@@ -4451,15 +4451,15 @@ namespace PcManagerLite
                     _historyButton.Enabled = !String.IsNullOrEmpty(_history);
                     _headline.Text = result.Title;
                     _headline.ForeColor = result.InternetVerified ? Palette.Success : Palette.Ink;
-                    _status.Text = String.IsNullOrEmpty(result.Recovery) ? result.Details ?? "检测完成" : result.Recovery;
+                    _status.Text = result.Recovery ?? "检测完成";
                     _wifi.Text = result.Link;
                     _address.Text = result.Address;
                     _internet.Text = result.Internet;
                     _internet.ForeColor = result.InternetVerified ? Palette.Success : Palette.Warning;
                     _guidance.Text = result.Action;
-                    if (!String.IsNullOrEmpty(result.Recovery) && !String.IsNullOrEmpty(result.Details))
+                    if (!String.IsNullOrEmpty(result.Details))
                     {
-                        _guidance.Text += " " + result.Details;
+                        _guidance.Text += Environment.NewLine + result.Details;
                     }
                 });
             });
