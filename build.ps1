@@ -6,13 +6,12 @@
 # src\app.manifest、README.md 的版本行、dist\version.js、dist\version.json
 # 与 dist\SHA256.txt 都由本脚本自动生成/同步。
 # ============================================================
-$Version = "2.7.0"
+$Version = "2.8.0"
 $ReleaseNotes = @(
-    "一键体检与系统状态读取改为后台执行，界面切换更流畅",
-    "启动项、恢复中心、计划任务查询等操作改为后台执行，不再卡住界面",
-    "修复 Defender 病毒库更新与扫描在错误输出较多时可能无响应的问题",
-    "更新安装后自动清理旧版本 .bak；本地清理日志与帧采样按保留期自动清理",
-    "修正无 D 盘机器体检分被误扣；软件管理搜索改为行可见性过滤，输入更流畅"
+    "网络诊断分别检查系统代理、HTTPS 直连、DNS 与 Ping；可暂停失效的本机手动代理并恢复",
+    "首页改为显示待处理事项和系统盘余量，提供清理、软件更新和网络入口",
+    "清理前可预览目录与预计释放量，回收站、Windows.old 等高影响项目需额外确认",
+    "软件管理支持通过 WinGet 检查和选择更新，逐项显示执行结果"
 )
 
 $compiler = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -117,7 +116,7 @@ window.PC_MANAGER_LITE_RELEASE = {
   "versionName": "$Version",
   "size": $($exeItem.Length),
   "sha256": "$sha256",
-  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite.exe",
+  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-$Version.exe",
   "releaseNotes": [
 $notesJson
   ]

@@ -1074,7 +1074,7 @@ namespace PcManagerLite
             Label privacy = new Label();
             privacy.Dock = DockStyle.Top;
             privacy.Height = 38;
-            privacy.Text = "本地运行 · 无数据上传\n点击功能按钮即开始执行";
+            privacy.Text = "本地运行 · 无遥测\n扫描仅查看状态";
             privacy.Font = Palette.Small;
             privacy.ForeColor = Palette.SidebarMuted;
 
@@ -1553,123 +1553,6 @@ namespace PcManagerLite
         }
     }
 
-    internal sealed class HealthRing : Control
-    {
-        private int _score = -1;
-        private string _status = "待体检";
-        private string _caption = "运行一次体检了解当前状态";
-
-        public HealthRing()
-        {
-            SetStyle(
-                ControlStyles.UserPaint |
-                ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.OptimizedDoubleBuffer |
-                ControlStyles.SupportsTransparentBackColor,
-                true);
-            BackColor = Color.Transparent;
-            DoubleBuffered = true;
-        }
-
-        public void SetResult(int score, string status, string caption)
-        {
-            _score = score;
-            _status = status;
-            _caption = caption;
-            Invalidate();
-        }
-
-        public void SetChecking(string text)
-        {
-            _score = -1;
-            _status = "体检中";
-            _caption = text;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            float scale = Ui.ScaleFactor(e.Graphics);
-            int captionHeight = String.IsNullOrWhiteSpace(_caption)
-                ? 0
-                : Ui.Scale(e.Graphics, 26);
-            int size = Math.Min(Width, Height) - Ui.Scale(e.Graphics, 24) - captionHeight;
-            if (size < Ui.Scale(e.Graphics, 96))
-            {
-                size = Math.Min(Width, Height) - Ui.Scale(e.Graphics, 24);
-            }
-            Rectangle ring = new Rectangle(
-                (Width - size) / 2,
-                Ui.Scale(e.Graphics, 8),
-                size,
-                size);
-
-            Color trackColor = Palette.IsDark
-                ? Color.FromArgb(55, 255, 255, 255)
-                : Color.FromArgb(30, Palette.Accent);
-            using (Pen background = new Pen(trackColor, 10F * scale))
-            {
-                background.StartCap = LineCap.Round;
-                background.EndCap = LineCap.Round;
-                e.Graphics.DrawArc(background, ring, -90, 360);
-            }
-
-            int value = _score < 0 ? 360 : (int)(360.0 * _score / 100.0);
-            using (Pen foreground = new Pen(Palette.Accent, 10F * scale))
-            {
-                foreground.StartCap = LineCap.Round;
-                foreground.EndCap = LineCap.Round;
-                e.Graphics.DrawArc(foreground, ring, -90, value);
-            }
-
-            string number = _score < 0 ? "—" : _score.ToString();
-            Font numberFont = Palette.RingNumber;
-            {
-                Rectangle numberArea = new Rectangle(
-                    0,
-                    ring.Top + Ui.Scale(e.Graphics, 22),
-                    Width,
-                    Ui.Scale(e.Graphics, 48));
-                TextRenderer.DrawText(
-                    e.Graphics,
-                    number,
-                    numberFont,
-                    numberArea,
-                    Palette.Ink,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
-            TextRenderer.DrawText(
-                e.Graphics,
-                _status,
-                Palette.BodyBold,
-                new Rectangle(
-                    0,
-                    ring.Top + Ui.Scale(e.Graphics, 72),
-                    Width,
-                    Ui.Scale(e.Graphics, 24)),
-                Palette.Ink,
-                TextFormatFlags.HorizontalCenter);
-            if (!String.IsNullOrWhiteSpace(_caption))
-            {
-                TextRenderer.DrawText(
-                    e.Graphics,
-                    _caption,
-                    Palette.Small,
-                    new Rectangle(
-                        Ui.Scale(e.Graphics, 4),
-                        ring.Bottom + Ui.Scale(e.Graphics, 2),
-                        Width - Ui.Scale(e.Graphics, 8),
-                        Ui.Scale(e.Graphics, 22)),
-                    Palette.Muted,
-                    TextFormatFlags.HorizontalCenter |
-                    TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.WordBreak |
-                    TextFormatFlags.EndEllipsis);
-            }
-        }
-    }
-
     internal static class Ui
     {
         public static int Scale(Graphics graphics, int value)
@@ -1923,7 +1806,8 @@ namespace PcManagerLite
         public event Action<ManagerView> NavigateRequested;
         public event Action QuickCheckRequested;
 
-        private readonly HealthRing _ring;
+        private readonly Label _checkResult;
+        private readonly Label _diskValue;
         private readonly Label _checkButtonLabel;
         private readonly Button _checkButton;
         private readonly Button _memoryButton;
@@ -1935,7 +1819,7 @@ namespace PcManagerLite
         private readonly Label _networkValue;
         private readonly Label _junkValue;
         private readonly Label _networkCardValue;
-        private readonly Label _gameCardValue;
+        private NetworkReport _lastNetworkReport;
 
         public DashboardPage()
         {
@@ -1958,7 +1842,7 @@ namespace PcManagerLite
             root.Controls.Add(
                 Ui.BuildPageHeader(
                     "首页体检",
-                    "查看系统状态，处理影响游戏流畅度的常见问题",
+                    "查看磁盘余量、可清理文件和网络连接。",
                     "刷新状态",
                     delegate { RefreshKnownFromParent(); }),
                 0,
@@ -1982,7 +1866,7 @@ namespace PcManagerLite
             heroText.Dock = DockStyle.Fill;
             heroText.BackColor = Color.Transparent;
             Label heroTitle = Ui.Label(
-                "系统状态概览",
+                "这台电脑有什么需要处理？",
                 Palette.HeroTitle,
                 Palette.Ink,
                 ContentAlignment.MiddleLeft);
@@ -1991,7 +1875,7 @@ namespace PcManagerLite
             heroText.Controls.Add(heroTitle);
 
             Label heroDescription = Ui.Label(
-                "检查垃圾、网络、游戏和虚拟内存，或一键释放内存；扫描不会自动修改系统。",
+                "检查清理空间和网络连接，完成后可直接打开对应工具。",
                 Palette.Body,
                 Palette.Muted,
                 ContentAlignment.MiddleLeft);
@@ -2020,11 +1904,20 @@ namespace PcManagerLite
             };
             heroText.Controls.Add(_checkButton);
 
-            _memoryButton = Ui.CreateButton("释放内存", false);
+            _memoryButton = Ui.CreateButton("查看内存", false);
             _memoryButton.Width = 112;
             _memoryButton.Height = 38;
             _memoryButton.Location = new Point(142, 107);
-            _memoryButton.Click += delegate { BoostMemory(); };
+            ContextMenuStrip memoryMenu = new ContextMenuStrip();
+            memoryMenu.Items.Add("打开任务管理器", null, delegate
+            {
+                try { Process.Start(Path.Combine(Environment.SystemDirectory, "Taskmgr.exe")); }
+                catch { _checkButtonLabel.Text = "无法打开任务管理器，请按 Ctrl+Shift+Esc。"; }
+            });
+            memoryMenu.Items.Add("高级：整理内存", null, delegate { BoostMemory(); });
+            _memoryButton.ContextMenuStrip = memoryMenu;
+            _memoryButton.Click += delegate { memoryMenu.Show(_memoryButton, 0, _memoryButton.Height); };
+            Disposed += delegate { memoryMenu.Dispose(); };
             heroText.Controls.Add(_memoryButton);
 
             _checkButtonLabel = Ui.Label(
@@ -2036,11 +1929,23 @@ namespace PcManagerLite
             _checkButtonLabel.Location = new Point(266, 116);
             heroText.Controls.Add(_checkButtonLabel);
 
-            _ring = new HealthRing();
-            _ring.Dock = DockStyle.Fill;
+            TableLayoutPanel checkStatus = new TableLayoutPanel();
+            checkStatus.Dock = DockStyle.Fill;
+            checkStatus.Padding = new Padding(12, 16, 0, 18);
+            checkStatus.BackColor = Color.Transparent;
+            checkStatus.RowCount = 2;
+            checkStatus.ColumnCount = 1;
+            checkStatus.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            checkStatus.RowStyles.Add(new RowStyle(SizeType.Percent, 50F));
+            _checkResult = Ui.Label("等待检查", Palette.SectionTitle, Palette.AccentDark, ContentAlignment.MiddleLeft);
+            _checkResult.Dock = DockStyle.Fill;
+            _diskValue = Ui.Label("正在读取磁盘", Palette.Body, Palette.Muted, ContentAlignment.MiddleLeft);
+            _diskValue.Dock = DockStyle.Fill;
+            checkStatus.Controls.Add(_checkResult, 0, 0);
+            checkStatus.Controls.Add(_diskValue, 0, 1);
 
             heroLayout.Controls.Add(heroText, 0, 0);
-            heroLayout.Controls.Add(_ring, 1, 0);
+            heroLayout.Controls.Add(checkStatus, 1, 0);
             hero.Controls.Add(heroLayout);
             root.Controls.Add(hero, 0, 1);
 
@@ -2065,22 +1970,22 @@ namespace PcManagerLite
                 "前往清理",
                 delegate { Navigate(ManagerView.Cleanup); });
 
-            _gameCardValue = AddQuickCard(
+            AddQuickCard(
                 quickCards,
                 1,
-                "游戏加速",
-                "关闭后台占用并优化系统设置",
-                "等待检测",
+                "软件更新",
+                "查看版本并选择要更新的软件",
+                "由 WinGet 提供",
                 Palette.Aqua,
-                "立即加速",
-                delegate { Navigate(ManagerView.Game); });
+                "软件管理",
+                delegate { Navigate(ManagerView.Programs); });
 
             _networkCardValue = AddQuickCard(
                 quickCards,
                 2,
                 "网络修复",
-                "检测延迟、丢包和域名解析",
-                "网络已连接",
+                "检查代理、HTTPS 和域名解析",
+                "尚未检测",
                 Palette.Warning,
                 "检测网络",
                 delegate { Navigate(ManagerView.Network); });
@@ -2116,7 +2021,7 @@ namespace PcManagerLite
             _networkValue = AddOverviewRow(overviewLayout, 1, 2, "网络连接", "正在检测");
 
             _scoreHint = Ui.Label(
-                "体检会检查垃圾文件、网络、游戏后台和系统设置",
+                "检查过程仅收集状态。处理操作由你选择。",
                 Palette.Small,
                 Palette.Muted,
                 ContentAlignment.MiddleLeft);
@@ -2152,25 +2057,40 @@ namespace PcManagerLite
                 games != null && games.RunningGames.Count > 0
                     ? Palette.Success
                     : Palette.Ink;
-            _networkValue.Text = network == null ? "未检测到" : network.Summary;
-            _networkValue.ForeColor =
-                network != null && network.Available ? Palette.Success : Palette.Danger;
-            if (network != null)
+            if (network != null && _lastNetworkReport != null &&
+                network.Available == _lastNetworkReport.Available &&
+                network.AdapterName == _lastNetworkReport.AdapterName &&
+                network.LocalAddress == _lastNetworkReport.LocalAddress &&
+                network.Gateway == _lastNetworkReport.Gateway)
             {
-                _networkCardValue.Text = network.Available
-                    ? network.AdapterName + " · " + network.LinkSpeed
-                    : "未连接";
-            }
-            if (games != null && games.RunningGames.Count > 0)
-            {
-                _gameCardValue.Text = games.Summary + " 正在运行";
+                network = _lastNetworkReport;
             }
             else
             {
-                _gameCardValue.Text =
-                    games != null && games.InstalledSteamGames > 0
-                        ? "已识别 " + games.InstalledSteamGames + " 个 Steam 游戏"
-                        : "等待游戏启动";
+                _lastNetworkReport = null;
+            }
+            _networkValue.Text = network == null ? "未检测到" : network.Summary;
+            _networkValue.ForeColor = network == null || !network.Available ? Palette.Danger :
+                !network.Tested ? Palette.Muted : network.HttpsReachable ? Palette.Success : Palette.Warning;
+            if (network != null)
+            {
+                _networkCardValue.Text = network.Tested ? network.Summary : network.Available
+                    ? network.AdapterName + " · " + network.LinkSpeed
+                    : "未连接";
+            }
+            RefreshDiskSpace();
+        }
+
+        private void RefreshDiskSpace()
+        {
+            try
+            {
+                DriveInfo drive = new DriveInfo(Path.GetPathRoot(Environment.SystemDirectory));
+                _diskValue.Text = drive.Name.TrimEnd('\\') + " 剩余 " + Format.Bytes(drive.AvailableFreeSpace);
+            }
+            catch
+            {
+                _diskValue.Text = "无法读取磁盘余量";
             }
         }
 
@@ -2179,7 +2099,7 @@ namespace PcManagerLite
             _checkButton.Enabled = false;
             _checkButton.Text = "正在体检…";
             _checkButtonLabel.Text = "扫描中，不会自动删除文件";
-            _ring.SetChecking("正在检查文件与网络");
+            _checkResult.Text = "正在检查";
             _scoreHint.Text = "正在扫描…";
         }
 
@@ -2199,79 +2119,42 @@ namespace PcManagerLite
 
             if (!String.IsNullOrWhiteSpace(error))
             {
-                _ring.SetResult(0, "体检失败", "请查看管家日志");
+                _checkResult.Text = "检查未完成";
                 _scoreHint.Text = error;
                 _scoreHint.ForeColor = Palette.Danger;
                 return;
             }
 
-            long junkBytes = cleanup == null ? 0 : cleanup.TotalBytes;
-            int score = 100;
-            if (junkBytes > 0)
+            bool cleanupChecked = cleanup != null && cleanup.Error == null;
+            long recommended = 0;
+            if (cleanupChecked)
             {
-                score -= Math.Min(20, (int)Math.Ceiling(junkBytes / 1073741824.0 * 4));
-            }
-            if (SystemOptimizer.CanMovePageFileToD())
-            {
-                score -= 4;
-            }
-            int gameMode = SystemOptimizer.GetDword(
-                @"Software\Microsoft\GameBar",
-                "AutoGameModeEnabled",
-                0);
-            if (gameMode == 0)
-            {
-                score -= 3;
-            }
-            if (network != null)
-            {
-                if (!network.InternetReachable)
+                foreach (CleanupCategory category in cleanup.Categories)
                 {
-                    score -= 25;
-                }
-                else
-                {
-                    if (network.PacketLossPercent >= 10)
+                    if (category.DefaultSelected)
                     {
-                        score -= 10;
-                    }
-                    if (network.InternetLatencyMs >= 150)
-                    {
-                        score -= 6;
-                    }
-                    if (!network.DnsResolved)
-                    {
-                        score -= 10;
+                        recommended += category.SizeBytes;
                     }
                 }
             }
-            score = Math.Max(0, Math.Min(100, score));
-
-            string status = score >= 90 ? "状态优秀" :
-                score >= 75 ? "状态良好" :
-                score >= 60 ? "建议优化" : "需要处理";
-            _ring.SetResult(
-                score,
-                status,
-                cleanup == null
-                    ? "本次未完成垃圾扫描"
-                    : "本次体检结果，不是硬件跑分");
+            bool networkNeedsAttention = network != null && !network.HttpsReachable;
+            int actions = (recommended > 0 ? 1 : 0) + (networkNeedsAttention ? 1 : 0);
+            _checkResult.Text = actions > 0 ? actions + " 项可处理" :
+                cleanupChecked && network != null ? "暂无待处理事项" : "检查未完成";
+            RefreshDiskSpace();
             _scoreHint.ForeColor = Palette.Muted;
             _scoreHint.Text = String.Format(
-                "扫描于 {0:HH:mm} · 发现 {1} 个可清理文件，共 {2}",
-                DateTime.Now,
-                cleanup == null ? 0 : cleanup.TotalFiles,
-                Format.Bytes(junkBytes));
+                "检查于 {0:HH:mm} · {1}",
+                DateTime.Now, cleanupChecked ? "建议清理 " + Format.Bytes(recommended) : "清理扫描未完成");
 
-            _junkValue.Text = junkBytes > 0 ? Format.Bytes(junkBytes) + " 可清理" : "暂无可清理内容";
+            _junkValue.Text = !cleanupChecked ? "清理扫描未完成" :
+                recommended > 0 ? Format.Bytes(recommended) + " 建议清理" : "暂无推荐清理项";
             if (network != null)
             {
+                _lastNetworkReport = network;
                 _networkCardValue.Text = network.Summary;
                 _networkValue.Text = network.Summary;
-                _networkValue.ForeColor =
-                    network.InternetReachable && network.DnsResolved
-                        ? Palette.Success
-                        : Palette.Danger;
+                _networkValue.ForeColor = network.HttpsReachable ? Palette.Success : Palette.Warning;
             }
         }
 
@@ -2523,7 +2406,7 @@ namespace PcManagerLite
             totalPanel.Controls.Add(_totalValue);
 
             _summary = Ui.Label(
-                "点击扫描后展示可清理内容，点击清理按钮即执行。",
+                "扫描后可预览选中项目的路径和预计释放空间。",
                 Palette.Small,
                 Palette.Muted,
                 ContentAlignment.MiddleLeft);
@@ -2544,16 +2427,16 @@ namespace PcManagerLite
             _scanButton.Width = 102;
             _scanButton.Click += delegate { Scan(); };
 
-            Button selectAll = Ui.CreateButton("全选", false);
-            selectAll.Width = 68;
-            selectAll.Click += delegate { SelectAll(false); };
+            Button preview = Ui.CreateButton("查看范围", false);
+            preview.Width = 86;
+            preview.Click += delegate { ShowCleanupPreview(); };
             Button recommended = Ui.CreateButton("推荐项", false);
             recommended.Width = 80;
-            recommended.Click += delegate { SelectAll(true); };
+            recommended.Click += delegate { SelectRecommended(); };
 
             buttons.Controls.Add(_cleanButton);
             buttons.Controls.Add(_scanButton);
-            buttons.Controls.Add(selectAll);
+            buttons.Controls.Add(preview);
             buttons.Controls.Add(recommended);
 
             _progress = new ProgressBar();
@@ -2642,13 +2525,31 @@ namespace PcManagerLite
             gridCard.Controls.Add(_grid);
             root.Controls.Add(gridCard, 0, 2);
 
+            Panel footer = new Panel { Dock = DockStyle.Fill };
+            LinkLabel storage = new LinkLabel
+            {
+                Text = "获取 WinDirStat",
+                Dock = DockStyle.Right,
+                Width = 110,
+                TextAlign = ContentAlignment.MiddleRight,
+                LinkColor = Palette.AccentDark,
+                ActiveLinkColor = Palette.Accent,
+                Font = Palette.Small
+            };
+            storage.LinkClicked += delegate
+            {
+                try { Process.Start("https://github.com/windirstat/windirstat/releases/latest"); }
+                catch { _summary.Text = "无法打开浏览器，请访问 WinDirStat 的 GitHub Releases。"; }
+            };
             Label safety = Ui.Label(
                 "24 小时内新文件自动跳过；不会清理下载目录、桌面、文档、注册表或浏览器密码、书签和历史记录。",
                 Palette.Small,
                 Palette.Muted,
                 ContentAlignment.MiddleLeft);
             safety.Dock = DockStyle.Fill;
-            root.Controls.Add(safety, 0, 3);
+            footer.Controls.Add(safety);
+            footer.Controls.Add(storage);
+            root.Controls.Add(footer, 0, 3);
 
             ShowEmptyState();
         }
@@ -2669,6 +2570,7 @@ namespace PcManagerLite
                 row.Tag = category;
                 row.Cells["Selected"].Value = category.DefaultSelected;
                 row.Cells["Title"].Value = category.Title;
+                row.Cells["Title"].ToolTipText = CleanupScope(category);
                 row.Cells["Size"].Value = Format.Bytes(category.SizeBytes);
                 row.Cells["Advice"].Value = category.Recommendation;
                 row.Cells["Advice"].ToolTipText = category.RecommendationNote;
@@ -2757,9 +2659,22 @@ namespace PcManagerLite
             }
 
             long total = 0;
+            List<string> sensitive = new List<string>();
             foreach (CleanupCategory category in selected)
             {
                 total += category.SizeBytes;
+                if (category.Recommendation != "建议清理")
+                {
+                    sensitive.Add(category.Title + " · " + category.RecommendationNote);
+                }
+            }
+            if (sensitive.Count > 0 && MessageBox.Show(this,
+                String.Format("共选中 {0} 项，预计释放 {1}。以下项目需要额外确认：\n\n{2}",
+                    selected.Count, Format.Bytes(total), String.Join("\n", sensitive.ToArray())),
+                "确认清理范围", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) != DialogResult.OK)
+            {
+                return;
             }
 
             _busy = true;
@@ -2799,7 +2714,59 @@ namespace PcManagerLite
             });
         }
 
-        private void SelectAll(bool recommended)
+        private static string CleanupScope(CleanupCategory category)
+        {
+            return category.IsRecycleBin ? "各驱动器的回收站" :
+                String.Join(Environment.NewLine, category.Roots.ToArray());
+        }
+
+        private void ShowCleanupPreview()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            List<CleanupCategory> selected = GetSelectedCategories();
+            if (selected.Count == 0)
+            {
+                _summary.Text = "请先扫描并勾选要查看的项目。";
+                return;
+            }
+            StringBuilder preview = new StringBuilder();
+            long bytes = 0;
+            foreach (CleanupCategory category in selected)
+            {
+                bytes += category.SizeBytes;
+                preview.AppendLine(category.Title + " · " + Format.Bytes(category.SizeBytes));
+                preview.AppendLine(category.RecommendationNote);
+                preview.AppendLine(CleanupScope(category));
+                preview.AppendLine();
+            }
+            using (Form dialog = new Form())
+            {
+                dialog.Text = "清理范围 · 预计释放 " + Format.Bytes(bytes);
+                dialog.StartPosition = FormStartPosition.CenterParent;
+                dialog.ClientSize = new Size(650, 380);
+                dialog.ShowInTaskbar = false;
+                dialog.HandleCreated += delegate { NativeSystem.ApplyWindowTheme(dialog.Handle, Palette.IsDark); };
+                TextBox content = new TextBox
+                {
+                    Dock = DockStyle.Fill,
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Both,
+                    WordWrap = false,
+                    BackColor = Palette.Card,
+                    ForeColor = Palette.Ink,
+                    Font = Palette.Body,
+                    Text = preview.ToString()
+                };
+                dialog.Controls.Add(content);
+                dialog.ShowDialog(this);
+            }
+        }
+
+        private void SelectRecommended()
         {
             if (_busy || _categories == null)
             {
@@ -2812,9 +2779,7 @@ namespace PcManagerLite
                 {
                     continue;
                 }
-                row.Cells["Selected"].Value = recommended
-                    ? category.DefaultSelected
-                    : true;
+                row.Cells["Selected"].Value = category.DefaultSelected;
             }
         }
 
@@ -3751,6 +3716,10 @@ namespace PcManagerLite
         private readonly Button _advancedRepairButton;
         private readonly ProgressBar _progress;
         private readonly RichTextBox _repairLog;
+        private readonly Label _proxyValue;
+        private readonly Button _proxyRepairButton;
+        private Uri _pausedProxy;
+        private int _originalProxyFlags;
         private NetworkReport _report;
         private bool _busy;
 
@@ -3764,7 +3733,7 @@ namespace PcManagerLite
             root.RowCount = 5;
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 124F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
@@ -3773,7 +3742,7 @@ namespace PcManagerLite
             root.Controls.Add(
                 Ui.BuildPageHeader(
                     "网络修复",
-                    "检测网关、互联网延迟、丢包和域名解析；修复按钮点击后立即执行",
+                    "区分 Windows 代理、直连和域名解析问题，再选择对应修复。",
                     null,
                     null),
                 0,
@@ -3787,11 +3756,12 @@ namespace PcManagerLite
             TableLayoutPanel adapterLayout = new TableLayoutPanel();
             adapterLayout.Dock = DockStyle.Fill;
             adapterLayout.ColumnCount = 2;
-            adapterLayout.RowCount = 2;
+            adapterLayout.RowCount = 3;
             adapterLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55F));
             adapterLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45F));
             adapterLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 58F));
             adapterLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 42F));
+            adapterLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
 
             _adapterValue = Ui.Label(
                 "正在读取网络…",
@@ -3825,6 +3795,29 @@ namespace PcManagerLite
             adapterLayout.Controls.Add(_summary, 1, 0);
             adapterLayout.Controls.Add(_ipValue, 0, 1);
             adapterLayout.Controls.Add(_gatewayValue, 1, 1);
+
+            FlowLayoutPanel proxyActions = new FlowLayoutPanel();
+            proxyActions.Dock = DockStyle.Fill;
+            proxyActions.WrapContents = false;
+            _proxyValue = Ui.Label("代理状态：待检测", Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
+            _proxyValue.AutoSize = true;
+            _proxyValue.Margin = new Padding(0, 11, 12, 0);
+            Button proxySettings = Ui.CreateButton("Windows 代理设置", false);
+            proxySettings.AutoSize = true;
+            proxySettings.Click += delegate
+            {
+                try { Process.Start("ms-settings:network-proxy"); }
+                catch { _summary.Text = "请从 Windows 设置打开「网络和 Internet → 代理」。"; }
+            };
+            _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
+            _proxyRepairButton.AutoSize = true;
+            _proxyRepairButton.Visible = false;
+            _proxyRepairButton.Click += delegate { ChangeProxy(); };
+            proxyActions.Controls.Add(_proxyValue);
+            proxyActions.Controls.Add(proxySettings);
+            proxyActions.Controls.Add(_proxyRepairButton);
+            adapterLayout.Controls.Add(proxyActions, 0, 2);
+            adapterLayout.SetColumnSpan(proxyActions, 2);
             adapterCard.Controls.Add(adapterLayout);
             root.Controls.Add(adapterCard, 0, 1);
 
@@ -3841,10 +3834,10 @@ namespace PcManagerLite
             {
                 metricsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.666F));
             }
-            _latencyValue = AddMetric(metricsLayout, 0, 0, "互联网延迟", "—");
-            _lossValue = AddMetric(metricsLayout, 1, 0, "丢包率", "—");
+            _latencyValue = AddMetric(metricsLayout, 0, 0, "公网 Ping", "—");
+            _lossValue = AddMetric(metricsLayout, 1, 0, "Ping 丢包", "—");
             _jitterValue = AddMetric(metricsLayout, 2, 0, "抖动", "—");
-            _dnsValue = AddMetric(metricsLayout, 3, 0, "域名解析", "—");
+            _dnsValue = AddMetric(metricsLayout, 3, 0, "本机 DNS", "—");
             _gatewayLatencyValue = AddMetric(metricsLayout, 4, 0, "网关延迟", "—");
             _linkValue = AddMetric(metricsLayout, 5, 0, "链路速度", "—");
             metrics.Controls.Add(metricsLayout);
@@ -3882,9 +3875,8 @@ namespace PcManagerLite
                 NativeSystem.ApplyControlTheme(_repairLog.Handle, Palette.IsDark, false);
             };
             _repairLog.Text =
-                "快速修复：清空 DNS 缓存、刷新 ARP 并重新注册 DNS。\r\n" +
-                "高级修复：重置 Winsock 和 TCP/IP，需要重启电脑。\r\n" +
-                "按钮点击即执行，修复记录会保存在本机。";
+                "先检测网络。代理客户端退出后，如果本机代理端口已关闭且直连可用，可以暂停手动代理。\r\n" +
+                "快速修复刷新 DNS 和 ARP 缓存。高级重置适用于协议栈故障，执行后需要重启。";
             logLayout.Controls.Add(_repairLog, 0, 1);
             logCard.Controls.Add(logLayout);
             root.Controls.Add(logCard, 0, 3);
@@ -3952,6 +3944,9 @@ namespace PcManagerLite
             _gatewayValue.Text = "网关：" + report.Gateway;
             _summary.Text = report.Summary;
             _linkValue.Text = report.LinkSpeed;
+            _proxyValue.Text = "代理状态：" + report.ProxyStatus;
+            _proxyRepairButton.Text = _pausedProxy == null ? "暂停失效代理" : "恢复原代理";
+            _proxyRepairButton.Visible = _pausedProxy != null || report.StaleLocalProxy != null;
             if (!report.Tested)
             {
                 _summary.ForeColor = report.Available ? Palette.AccentDark : Palette.Danger;
@@ -3964,13 +3959,14 @@ namespace PcManagerLite
                 return;
             }
             _summary.ForeColor =
-                report.Summary.IndexOf("正常", StringComparison.Ordinal) >= 0
+                report.HttpsReachable
                     ? Palette.Success
                     : report.Available ? Palette.Warning : Palette.Danger;
             _latencyValue.Text = Format.Milliseconds(report.InternetLatencyMs);
             _lossValue.Text = report.PacketLossPercent.ToString("0.#") + " %";
             _dnsValue.Text = report.DnsResolved ? "正常" : "异常";
-            _dnsValue.ForeColor = report.DnsResolved ? Palette.Success : Palette.Danger;
+            _dnsValue.ForeColor = report.DnsResolved ? Palette.Success :
+                report.HttpsReachable ? Palette.Muted : Palette.Warning;
             _jitterValue.Text = Format.Milliseconds(report.JitterMs);
             _gatewayLatencyValue.Text = Format.Milliseconds(report.GatewayLatencyMs);
         }
@@ -3999,11 +3995,58 @@ namespace PcManagerLite
                     ApplyReport(report);
                     _repairLog.AppendText(
                         String.Format(
-                            "\r\n\r\n[{0:HH:mm:ss}] 检测完成：{1}，延迟 {2}，丢包 {3:0.#}%。",
+                            "\r\n\r\n[{0:HH:mm:ss}] {1}。公网 Ping（223.5.5.5）：{2}，丢包 {3:0.#}%。",
                             DateTime.Now,
                             report.Summary,
                             Format.Milliseconds(report.InternetLatencyMs),
                             report.PacketLossPercent));
+                });
+            });
+        }
+
+        private void ChangeProxy()
+        {
+            bool restore = _pausedProxy != null;
+            Uri proxy = restore ? _pausedProxy : _report == null ? null : _report.StaleLocalProxy;
+            if (_busy || proxy == null ||
+                MessageBox.Show(this,
+                    (restore ? "重新启用手动代理 " : "暂停失效的手动代理 ") + proxy.Authority + "？\n" +
+                    "代理地址会保留，也可以从 Windows 代理设置启用。",
+                    "Windows 手动代理", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2) != DialogResult.OK)
+            {
+                return;
+            }
+            _busy = true;
+            SetBusy(true, "正在核对代理状态…");
+            int? restoreFlags = restore ? (int?)_originalProxyFlags : null;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                bool success = false;
+                int previousFlags = 0;
+                string message;
+                try { message = NetworkDiagnostics.ChangeLocalProxy(proxy, restoreFlags, out success, out previousFlags); }
+                catch (Exception ex)
+                {
+                    FileLogger.Write("修改 Windows 手动代理失败: " + ex.GetType().Name);
+                    message = "无法更新代理设置，请从 Windows 代理设置处理。";
+                }
+                SafeBeginInvoke(delegate
+                {
+                    _busy = false;
+                    SetBusy(false, null);
+                    _repairLog.AppendText("\r\n\r\n" + message);
+                    if (success)
+                    {
+                        _pausedProxy = restore ? null : proxy;
+                        _originalProxyFlags = previousFlags;
+                        Test();
+                    }
+                    else
+                    {
+                        _summary.Text = message;
+                        _summary.ForeColor = Palette.Warning;
+                    }
                 });
             });
         }
@@ -4023,7 +4066,12 @@ namespace PcManagerLite
             {
                 return;
             }
-            RunRepair(true);
+            if (MessageBox.Show(this, "重置会影响自定义 TCP/IP 配置，执行后需要重启。继续吗？",
+                "高级网络重置", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2) == DialogResult.OK)
+            {
+                RunRepair(true);
+            }
         }
 
         private void RunRepair(bool advanced)
@@ -4039,8 +4087,6 @@ namespace PcManagerLite
                 {
                     _busy = false;
                     SetBusy(false, null);
-                    _summary.Text = advanced ? "高级修复完成，需重启" : "快速修复完成";
-                    _summary.ForeColor = Palette.Success;
                     StringBuilder text = new StringBuilder();
                     text.AppendFormat(
                         "\r\n\r\n[{0:HH:mm:ss}] {1}\r\n",
@@ -4055,10 +4101,9 @@ namespace PcManagerLite
                         text.AppendLine("请重启电脑后再次检测网络。");
                     }
                     _repairLog.AppendText(text.ToString());
-                    _summary.Text = advanced
-                        ? "网络协议栈已重置，请重启后重新检测。"
-                        : "DNS 与局域网缓存已刷新，建议重新检测。";
-                    _summary.ForeColor = Palette.Success;
+                    _summary.Text = !result.Success ? "部分操作未完成，请查看记录。" :
+                        advanced ? "网络协议栈已重置，请重启后重新检测。" : "缓存已刷新，建议重新检测。";
+                    _summary.ForeColor = result.Success ? Palette.Success : Palette.Warning;
                 });
             });
         }
@@ -4068,6 +4113,7 @@ namespace PcManagerLite
             _testButton.Enabled = !busy;
             _quickRepairButton.Enabled = !busy;
             _advancedRepairButton.Enabled = !busy;
+            _proxyRepairButton.Enabled = !busy;
             _progress.Visible = busy;
             if (!String.IsNullOrWhiteSpace(text))
             {
@@ -6110,6 +6156,171 @@ namespace PcManagerLite
         }
     }
 
+    internal sealed class SoftwareUpdatesDialog : Form
+    {
+        private readonly DataGridView _grid;
+        private readonly Label _status;
+        private readonly Button _update;
+        private bool _busy;
+
+        public SoftwareUpdatesDialog()
+        {
+            Text = "软件更新 · WinGet";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(800, 450);
+            MinimumSize = new Size(600, 350);
+            BackColor = Palette.Canvas;
+            Font = Palette.Body;
+            ShowInTaskbar = false;
+            HandleCreated += delegate { NativeSystem.ApplyWindowTheme(Handle, Palette.IsDark); };
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(16);
+            layout.ColumnCount = 1;
+            layout.RowCount = 3;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+            Controls.Add(layout);
+
+            _status = Ui.Label("正在检查可用更新…", Palette.Body, Palette.Ink, ContentAlignment.MiddleLeft);
+            _status.Dock = DockStyle.Fill;
+            layout.Controls.Add(_status, 0, 0);
+
+            _grid = new DataGridView();
+            _grid.Dock = DockStyle.Fill;
+            Ui.StyleGrid(_grid);
+            _grid.Columns.Add(new DataGridViewCheckBoxColumn
+                { Name = "Selected", HeaderText = "选择", FillWeight = 42F, MinimumWidth = 48 });
+            AddColumn("软件", 135F);
+            AddColumn("当前版本", 85F);
+            AddColumn("目标版本", 85F);
+            AddColumn("来源", 55F);
+            AddColumn("结果", 110F);
+            _grid.CurrentCellDirtyStateChanged += delegate
+            {
+                if (_grid.IsCurrentCellDirty)
+                {
+                    _grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                }
+            };
+            layout.Controls.Add(_grid, 0, 1);
+
+            FlowLayoutPanel actions = new FlowLayoutPanel();
+            actions.Dock = DockStyle.Fill;
+            actions.FlowDirection = FlowDirection.RightToLeft;
+            actions.WrapContents = false;
+            _update = Ui.CreateButton("更新所选", true);
+            _update.Width = 112;
+            _update.Enabled = false;
+            _update.Click += delegate { UpdateSelected(); };
+            Button close = Ui.CreateButton("关闭", false);
+            close.Width = 90;
+            close.Click += delegate { Close(); };
+            CancelButton = close;
+            actions.Controls.Add(close);
+            actions.Controls.Add(_update);
+            layout.Controls.Add(actions, 0, 2);
+            Shown += delegate { LoadUpdates(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (_busy && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                }
+            };
+        }
+
+        private void AddColumn(string name, float weight)
+        {
+            _grid.Columns.Add(new DataGridViewTextBoxColumn
+                { HeaderText = name, ReadOnly = true, FillWeight = weight, SortMode = DataGridViewColumnSortMode.NotSortable });
+        }
+
+        private void LoadUpdates()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error;
+                List<SoftwareUpdate> updates = WinGetUpdates.ListUpdates(out error);
+                Post(delegate
+                {
+                    foreach (SoftwareUpdate update in updates)
+                    {
+                        int index = _grid.Rows.Add(false, update.Name, update.CurrentVersion,
+                            update.AvailableVersion, update.Source, "待选择");
+                        _grid.Rows[index].Tag = update;
+                        _grid.Rows[index].Cells[1].ToolTipText = update.Id;
+                    }
+                    _status.Text = error ?? (updates.Count == 0 ? "未发现可用更新。" :
+                        "找到 " + updates.Count + " 个更新。勾选后启动对应安装器。");
+                    _update.Enabled = updates.Count > 0;
+                });
+            });
+        }
+
+        private void UpdateSelected()
+        {
+            List<KeyValuePair<int, SoftwareUpdate>> selected = new List<KeyValuePair<int, SoftwareUpdate>>();
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.Cells[0].Value is bool && (bool)row.Cells[0].Value && row.Tag is SoftwareUpdate)
+                {
+                    selected.Add(new KeyValuePair<int, SoftwareUpdate>(row.Index, (SoftwareUpdate)row.Tag));
+                }
+            }
+            if (selected.Count == 0)
+            {
+                _status.Text = "请先勾选要更新的软件。";
+                return;
+            }
+            _busy = true;
+            _grid.ReadOnly = true;
+            _update.Enabled = false;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                foreach (KeyValuePair<int, SoftwareUpdate> item in selected)
+                {
+                    int row = item.Key;
+                    Post(delegate
+                    {
+                        _status.Text = "正在更新 " + item.Value.Name + "，请查看安装器窗口。";
+                        _grid.Rows[row].Cells[5].Value = "正在更新…";
+                    });
+                    string result = WinGetUpdates.Install(item.Value);
+                    Post(delegate
+                    {
+                        _grid.Rows[row].Cells[5].Value = result;
+                        _grid.Rows[row].Cells[0].Value = false;
+                        if (result == "更新完成")
+                        {
+                            _grid.Rows[row].Cells[2].Value = item.Value.AvailableVersion;
+                        }
+                    });
+                }
+                Post(delegate
+                {
+                    _busy = false;
+                    _grid.ReadOnly = false;
+                    foreach (KeyValuePair<int, SoftwareUpdate> item in selected)
+                    {
+                        DataGridViewRow row = _grid.Rows[item.Key];
+                        row.Cells[0].ReadOnly = Object.Equals(row.Cells[5].Value, "更新完成");
+                    }
+                    _update.Enabled = true;
+                    _status.Text = "所选更新已处理，请查看各项结果。";
+                });
+            });
+        }
+
+        private void Post(Action action)
+        {
+            try { BeginInvoke(action); }
+            catch (InvalidOperationException) { }
+        }
+    }
+
     internal sealed class ProgramsPage : UserControl
     {
         private readonly DataGridView _grid;
@@ -6201,14 +6412,22 @@ namespace PcManagerLite
             };
             toolbar.Controls.Add(_search, 1, 0);
 
-            Label filterHint = Ui.Label(
-                "双击任意一行可打开安装目录",
-                Palette.Small,
-                Palette.Muted,
-                ContentAlignment.MiddleLeft);
-            filterHint.Dock = DockStyle.Fill;
-            filterHint.Margin = new Padding(4, 0, 0, 0);
-            toolbar.Controls.Add(filterHint, 2, 0);
+            Button updates = Ui.CreateButton("检查软件更新", true);
+            updates.Anchor = AnchorStyles.Right;
+            updates.Width = 126;
+            updates.Click += delegate
+            {
+                if (_busyAction)
+                {
+                    return;
+                }
+                using (SoftwareUpdatesDialog dialog = new SoftwareUpdatesDialog())
+                {
+                    dialog.ShowDialog(this);
+                }
+                ScanPrograms();
+            };
+            toolbar.Controls.Add(updates, 2, 0);
             root.Controls.Add(toolbar, 0, 2);
 
             RoundedPanel gridCard = new RoundedPanel();
@@ -6291,17 +6510,23 @@ namespace PcManagerLite
             _uninstallButton.Width = 108;
             _uninstallButton.Enabled = false;
             _uninstallButton.Click += delegate { UninstallSelected(); };
-            _forceButton = Ui.CreateButton("强制移除", false);
+            _forceButton = Ui.CreateButton("卸载修复", false);
             _forceButton.Width = 96;
             _forceButton.Enabled = false;
-            _forceButton.ForeColor = Palette.Danger;
-            _forceButton.EnabledChanged += delegate
+            ContextMenuStrip repairMenu = new ContextMenuStrip();
+            ToolStripItem removeEntry = repairMenu.Items.Add("移除失效卸载登记", null, delegate { ForceRemoveSelected(); });
+            repairMenu.Items.Add("获取 BCUninstaller（残留预览）", null, delegate
             {
-                _forceButton.ForeColor = _forceButton.Enabled
-                    ? Palette.Danger
-                    : Palette.Muted;
+                try { Process.Start("https://github.com/BCUninstaller/Bulk-Crap-Uninstaller/releases/latest"); }
+                catch { _status.Text = "无法打开浏览器，请访问 BCUninstaller 的 GitHub Releases。"; }
+            });
+            _forceButton.Click += delegate
+            {
+                InstalledProgram program = SelectedProgram();
+                removeEntry.Enabled = program != null && !program.CanUninstall;
+                repairMenu.Show(_forceButton, 0, _forceButton.Height);
             };
-            _forceButton.Click += delegate { ForceRemoveSelected(); };
+            Disposed += delegate { repairMenu.Dispose(); };
             _openButton = Ui.CreateButton("打开安装目录", false);
             _openButton.Width = 124;
             _openButton.Enabled = false;
@@ -6467,7 +6692,7 @@ namespace PcManagerLite
             }
             if (_forceButton != null)
             {
-                _forceButton.Enabled = !_loading && !_busyAction && program != null;
+                _forceButton.Enabled = !_loading && !_busyAction;
             }
             if (_openButton != null)
             {
@@ -6548,17 +6773,17 @@ namespace PcManagerLite
         private void ForceRemoveSelected()
         {
             InstalledProgram program = SelectedProgram();
-            if (program == null)
+            if (program == null || program.CanUninstall)
             {
                 return;
             }
             DialogResult confirm = MessageBox.Show(
                 this,
-                "强制移除只删除注册表中的卸载登记，不会运行程序自带的卸载器。\n\n" +
+                "将移除此程序的失效卸载登记。安装目录和个人数据会保留。\n\n" +
                 "程序：" + program.Name + "\n" +
                 "发布者：" + (String.IsNullOrWhiteSpace(program.Publisher) ? "未知" : program.Publisher) +
                 "\n\n确定继续吗？",
-                "强制移除",
+                "移除失效卸载登记",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2);
@@ -6567,27 +6792,8 @@ namespace PcManagerLite
                 return;
             }
 
-            bool deleteFolder = false;
-            if (!String.IsNullOrWhiteSpace(program.InstallLocation) &&
-                Directory.Exists(program.InstallLocation))
-            {
-                DialogResult folder = MessageBox.Show(
-                    this,
-                    "是否同时删除安装目录？\n\n" + program.InstallLocation +
-                    "\n\n选择「否」只移除注册表登记，文件会保留。",
-                    "删除安装目录",
-                    MessageBoxButtons.YesNoCancel,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                if (folder == DialogResult.Cancel)
-                {
-                    return;
-                }
-                deleteFolder = folder == DialogResult.Yes;
-            }
-
             string message;
-            if (InstalledProgramService.ForceRemove(program, deleteFolder, out message))
+            if (InstalledProgramService.RemoveUninstallEntry(program, out message))
             {
                 _actionMessage = message;
                 _status.Text = message;

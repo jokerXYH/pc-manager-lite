@@ -5,6 +5,7 @@ using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -199,7 +200,7 @@ namespace PcManagerLite
         // - stdout/stderr 全部异步读取，避免子进程把 4KB 管道写满后互相阻塞。
         // - 之前的 SystemOptimizer / StartupManagerService / NetworkDiagnostics
         //   各持有一份同步 ReadToEnd 实现，存在死锁风险且重复，现合并至此。
-        public static ProcessRunResult Run(string fileName, string arguments, int timeoutMs)
+        public static ProcessRunResult Run(string fileName, string arguments, int timeoutMs, Encoding encoding = null)
         {
             ProcessRunResult result = new ProcessRunResult();
             try
@@ -212,8 +213,8 @@ namespace PcManagerLite
                 startInfo.WindowStyle = ProcessWindowStyle.Hidden;
                 startInfo.RedirectStandardOutput = true;
                 startInfo.RedirectStandardError = true;
-                startInfo.StandardOutputEncoding = Encoding.Default;
-                startInfo.StandardErrorEncoding = Encoding.Default;
+                startInfo.StandardOutputEncoding = encoding ?? Encoding.Default;
+                startInfo.StandardErrorEncoding = encoding ?? Encoding.Default;
                 using (Process process = new Process())
                 {
                     process.StartInfo = startInfo;
@@ -1481,6 +1482,10 @@ namespace PcManagerLite
         public double PacketLossPercent;
         public bool DnsResolved;
         public bool InternetReachable;
+        public bool HttpsReachable;
+        public bool DirectHttpsReachable;
+        public Uri StaleLocalProxy;
+        public string ProxyStatus = "待检测";
         public string Summary = "尚未检测";
         public DateTime CheckedAt = DateTime.Now;
     }
@@ -1494,6 +1499,12 @@ namespace PcManagerLite
 
     internal static class NetworkDiagnostics
     {
+        private static readonly Uri[] HttpsTargets =
+        {
+            new Uri("https://jokerx.top/"),
+            new Uri("https://www.microsoft.com/")
+        };
+
         public static NetworkReport ReadAdapter()
         {
             NetworkReport report = new NetworkReport();
@@ -1592,13 +1603,31 @@ namespace PcManagerLite
 
                 if (progress != null)
                 {
-                    progress("正在测试互联网延迟…");
+                    progress("正在检查 HTTPS 和 Windows 代理…");
                 }
+                IWebProxy systemProxy = WebRequest.GetSystemWebProxy();
+                report.HttpsReachable = ProbeHttps(systemProxy);
+                if (!report.HttpsReachable)
+                {
+                    report.DirectHttpsReachable = ProbeHttps(null);
+                    int flags;
+                    Uri manualProxy = ReadManualLocalProxy();
+                    if (report.DirectHttpsReachable && manualProxy != null &&
+                        ProxyFlags(false, 0, out flags) && (flags & ManualProxyFlag) != 0 &&
+                        (flags & AutoConfigFlag) == 0 && IsProxyPortClosed(manualProxy))
+                    {
+                        report.StaleLocalProxy = manualProxy;
+                    }
+                }
+                report.ProxyStatus = report.StaleLocalProxy != null ? "本机代理端口无响应" :
+                    report.DirectHttpsReachable ? "直连可用，Windows 路径失败" :
+                    report.HttpsReachable ? "Windows 路径可用" : "HTTPS 路径均未通过";
+
                 PingSample internet = PingAddress("223.5.5.5", 5, 1200);
                 report.InternetLatencyMs = internet.AverageMs;
                 report.PacketLossPercent = internet.LossPercent;
                 report.JitterMs = internet.JitterMs;
-                report.InternetReachable = internet.SuccessCount > 0;
+                report.InternetReachable = report.HttpsReachable;
 
                 if (progress != null)
                 {
@@ -1606,33 +1635,39 @@ namespace PcManagerLite
                 }
                 try
                 {
-                    IPAddress[] addresses = Dns.GetHostAddresses("store.steampowered.com");
-                    report.DnsResolved = addresses != null && addresses.Length > 0;
+                    IAsyncResult pending = Dns.BeginGetHostAddresses(HttpsTargets[0].Host, null, null);
+                    using (WaitHandle completed = pending.AsyncWaitHandle)
+                    {
+                        if (completed.WaitOne(2000))
+                        {
+                            report.DnsResolved = Dns.EndGetHostAddresses(pending).Length > 0;
+                        }
+                    }
                 }
                 catch
                 {
                     report.DnsResolved = false;
                 }
 
-                if (!report.InternetReachable)
+                if (report.StaleLocalProxy != null)
                 {
-                    report.Summary = "互联网连接异常";
+                    report.Summary = "直连可用，本机代理未启动";
+                }
+                else if (report.DirectHttpsReachable)
+                {
+                    report.Summary = "直连可用，请检查 Windows 代理";
+                }
+                else if (report.HttpsReachable)
+                {
+                    report.Summary = "HTTPS 连接正常";
                 }
                 else if (!report.DnsResolved)
                 {
-                    report.Summary = "可以联网，但域名解析异常";
-                }
-                else if (report.PacketLossPercent >= 20)
-                {
-                    report.Summary = "连接不稳定，存在明显丢包";
-                }
-                else if (report.InternetLatencyMs >= 150)
-                {
-                    report.Summary = "网络可用，但延迟偏高";
+                    report.Summary = "HTTPS 未通过，域名解析异常";
                 }
                 else
                 {
-                    report.Summary = "网络连接正常";
+                    report.Summary = "HTTPS 未通过，请检查连接";
                 }
                 report.CheckedAt = DateTime.Now;
             }
@@ -1644,14 +1679,209 @@ namespace PcManagerLite
             return report;
         }
 
+        private static bool ProbeHttps(IWebProxy proxy)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            foreach (Uri target in HttpsTargets)
+            {
+                try
+                {
+                    HttpWebRequest request = (HttpWebRequest)WebRequest.Create(target);
+                    request.Proxy = proxy;
+                    request.Method = "HEAD";
+                    request.UserAgent = "PcManagerLite";
+                    request.AllowAutoRedirect = false;
+                    request.Timeout = 4500;
+                    request.ReadWriteTimeout = 4500;
+                    using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                    {
+                        if ((int)response.StatusCode < 400)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                catch (WebException ex)
+                {
+                    if (ex.Response != null)
+                    {
+                        ex.Response.Close();
+                    }
+                }
+            }
+            return false;
+        }
+
+        private const string InternetSettings = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private const string InternetPolicy = @"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings";
+        private const int DirectFlag = 1;
+        private const int ManualProxyFlag = 2;
+        private const int AutoConfigFlag = 4;
+        private const int PerConnectionOption = 75;
+
+        public static string ChangeLocalProxy(Uri expected, int? originalFlags, out bool success, out int previousFlags)
+        {
+            success = false;
+            previousFlags = 0;
+            bool restore = originalFlags.HasValue;
+            int flags;
+            if (expected == null || !expected.Equals(ReadManualLocalProxy()) ||
+                !ProxyFlags(false, 0, out flags) ||
+                ((flags & ManualProxyFlag) != 0) == restore || (flags & AutoConfigFlag) != 0 ||
+                (restore && flags != ((originalFlags.Value & ~ManualProxyFlag) | DirectFlag)))
+            {
+                return "代理设置已变更或由策略管理，请到 Windows 代理设置核对。";
+            }
+            if (!restore && (ProbeHttps(WebRequest.GetSystemWebProxy()) ||
+                !ProbeHttps(null) || !IsProxyPortClosed(expected)))
+            {
+                return "代理状态已变化，请重新检测。";
+            }
+            int currentFlags;
+            if (!expected.Equals(ReadManualLocalProxy()) || !ProxyFlags(false, 0, out currentFlags) ||
+                currentFlags != flags)
+            {
+                return "代理设置已变更，请重新检测。";
+            }
+            int newFlags = restore ? originalFlags.Value : (flags & ~ManualProxyFlag) | DirectFlag;
+            if (!ProxyFlags(true, newFlags, out currentFlags))
+            {
+                return "Windows 未能修改代理设置，请到系统代理设置处理。";
+            }
+            InternetSetOption(IntPtr.Zero, 95, IntPtr.Zero, 0);
+            InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+            previousFlags = flags;
+            success = true;
+            FileLogger.Write(restore ? "已恢复本机手动代理。" : "已暂停失效的本机手动代理。");
+            return restore ? "已恢复本机代理，请重新检测。" : "已暂停手动代理，代理地址已保留。";
+        }
+
+        private static Uri ReadManualLocalProxy()
+        {
+            using (RegistryKey machinePolicy = Registry.LocalMachine.OpenSubKey(InternetPolicy))
+            using (RegistryKey userPolicy = Registry.CurrentUser.OpenSubKey(InternetPolicy))
+            using (RegistryKey policy = Registry.CurrentUser.OpenSubKey(
+                @"Software\Policies\Microsoft\Internet Explorer\Control Panel"))
+            using (RegistryKey settings = Registry.CurrentUser.OpenSubKey(InternetSettings))
+            {
+                if (settings == null || machinePolicy != null || userPolicy != null ||
+                    (policy != null && policy.GetValue("Proxy") != null))
+                {
+                    return null;
+                }
+                string server = settings.GetValue("ProxyServer") as string;
+                Uri proxy = null;
+                foreach (string entry in (server ?? String.Empty).Split(';'))
+                {
+                    string address = entry.Substring(entry.IndexOf('=') + 1).Trim();
+                    if (address.Length == 0)
+                    {
+                        continue;
+                    }
+                    Uri candidate;
+                    if (!Uri.TryCreate("http://" + address, UriKind.Absolute, out candidate) ||
+                        !candidate.IsLoopback || candidate.UserInfo.Length != 0 ||
+                        candidate.PathAndQuery != "/" || candidate.Fragment.Length != 0 ||
+                        (proxy != null && !proxy.Equals(candidate)))
+                    {
+                        return null;
+                    }
+                    proxy = candidate;
+                }
+                return proxy;
+            }
+        }
+
+        private static bool IsProxyPortClosed(Uri proxy)
+        {
+            IPAddress address;
+            if (IPAddress.TryParse(proxy.DnsSafeHost, out address) && IPAddress.IsLoopback(address))
+            {
+                return IsLoopbackPortClosed(address, proxy.Port);
+            }
+            return proxy.DnsSafeHost.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+                IsLoopbackPortClosed(IPAddress.Loopback, proxy.Port) &&
+                (!Socket.OSSupportsIPv6 || IsLoopbackPortClosed(IPAddress.IPv6Loopback, proxy.Port));
+        }
+
+        private static bool IsLoopbackPortClosed(IPAddress address, int port)
+        {
+            using (TcpClient client = new TcpClient(address.AddressFamily))
+            {
+                try
+                {
+                    IAsyncResult pending = client.BeginConnect(address, port, null, null);
+                    using (WaitHandle completed = pending.AsyncWaitHandle)
+                    {
+                        if (!completed.WaitOne(3500))
+                        {
+                            return false;
+                        }
+                        client.EndConnect(pending);
+                    }
+                }
+                catch (SocketException ex)
+                {
+                    return ex.SocketErrorCode == SocketError.ConnectionRefused;
+                }
+            }
+            return false;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ConnectionOptionList
+        {
+            public int Size;
+            public IntPtr Connection;
+            public int Count;
+            public int Error;
+            public IntPtr Options;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ConnectionOption
+        {
+            public int Option;
+            public IntPtr Value;
+        }
+
+        [DllImport("wininet.dll", EntryPoint = "InternetQueryOptionW", SetLastError = true)]
+        private static extern bool InternetQueryOption(
+            IntPtr handle, int option, ref ConnectionOptionList list, ref int length);
+
+        [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW", SetLastError = true)]
+        private static extern bool InternetSetConnectionOption(
+            IntPtr handle, int option, ref ConnectionOptionList list, int length);
+
+        [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW")]
+        private static extern bool InternetSetOption(IntPtr handle, int option, IntPtr buffer, int length);
+
+        private static bool ProxyFlags(bool set, int value, out int flags)
+        {
+            ConnectionOption option = new ConnectionOption { Option = set ? 1 : 10, Value = new IntPtr(value) };
+            IntPtr buffer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ConnectionOption)));
+            try
+            {
+                Marshal.StructureToPtr(option, buffer, false);
+                int length = Marshal.SizeOf(typeof(ConnectionOptionList));
+                ConnectionOptionList list = new ConnectionOptionList { Size = length, Count = 1, Options = buffer };
+                bool success = set
+                    ? InternetSetConnectionOption(IntPtr.Zero, PerConnectionOption, ref list, length)
+                    : InternetQueryOption(IntPtr.Zero, PerConnectionOption, ref list, ref length);
+                flags = ((ConnectionOption)Marshal.PtrToStructure(buffer, typeof(ConnectionOption))).Value.ToInt32();
+                return success;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+
         public static RepairResult QuickRepair()
         {
             RepairResult result = new RepairResult();
-            result.Lines.Add(RunRepairCommand("ipconfig.exe", "/flushdns"));
-            result.Lines.Add(RunRepairCommand("netsh.exe", "interface ip delete arpcache"));
-            result.Lines.Add(RunRepairCommand("ipconfig.exe", "/registerdns"));
-            result.Success = true;
-            result.RestartRequired = false;
+            result.Success = RunRepairCommand(result, "ipconfig.exe", "/flushdns");
+            result.Success &= RunRepairCommand(result, "netsh.exe", "interface ip delete arpcache");
             FileLogger.Write("网络快速修复:\r\n" + String.Join("\r\n", result.Lines.ToArray()));
             return result;
         }
@@ -1659,23 +1889,24 @@ namespace PcManagerLite
         public static RepairResult AdvancedRepair()
         {
             RepairResult result = new RepairResult();
-            result.Lines.Add(RunRepairCommand("netsh.exe", "winsock reset"));
-            result.Lines.Add(RunRepairCommand("netsh.exe", "int ip reset"));
-            result.Success = true;
-            result.RestartRequired = true;
+            bool winsock = RunRepairCommand(result, "netsh.exe", "winsock reset");
+            bool tcp = RunRepairCommand(result, "netsh.exe", "int ip reset");
+            result.Success = winsock && tcp;
+            result.RestartRequired = winsock || tcp;
             FileLogger.Write("网络高级修复:\r\n" + String.Join("\r\n", result.Lines.ToArray()));
             return result;
         }
 
-        private static string RunRepairCommand(string fileName, string arguments)
+        private static bool RunRepairCommand(RepairResult result, string fileName, string arguments)
         {
             ProcessRunResult run = ProcessRunner.Run(fileName, arguments, 8000);
             string text = run.Combined.Trim();
             if (text.Length == 0)
             {
-                text = run.TimedOut ? "命令超时" : "命令完成";
+                text = run.TimedOut ? "命令超时" : "退出码 " + run.ExitCode;
             }
-            return fileName + " " + arguments + "：" + text;
+            result.Lines.Add(fileName + " " + arguments + "：" + text);
+            return !run.TimedOut && run.ExitCode == 0;
         }
 
         private static PingSample PingAddress(string address, int attempts, int timeout)
@@ -3766,6 +3997,7 @@ namespace PcManagerLite
 
                     Uri downloadUri;
                     if (!Uri.TryCreate(info.DownloadUrl, UriKind.Absolute, out downloadUri) ||
+                        downloadUri.Scheme != Uri.UriSchemeHttps ||
                         !downloadUri.Host.Equals(
                             "jokerx.top",
                             StringComparison.OrdinalIgnoreCase))
@@ -4673,6 +4905,113 @@ namespace PcManagerLite
         public string KeyName;
     }
 
+    internal sealed class SoftwareUpdate
+    {
+        public string Name;
+        public string Id;
+        public string CurrentVersion;
+        public string AvailableVersion;
+        public string Source;
+    }
+
+    internal static class WinGetUpdates
+    {
+        private static readonly Regex PackageRow = new Regex(
+            @"^(.+?)\s+([A-Za-z0-9][A-Za-z0-9._+\-]*)\s+(\S+)\s+([A-Za-z0-9][A-Za-z0-9._+:~\-]*)\s+(winget|msstore)\s*$",
+            RegexOptions.CultureInvariant);
+        private static readonly string WinGetPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"Microsoft\WindowsApps\winget.exe");
+
+        public static List<SoftwareUpdate> ListUpdates(out string error)
+        {
+            List<SoftwareUpdate> updates = new List<SoftwareUpdate>();
+            error = null;
+            if (!File.Exists(WinGetPath))
+            {
+                error = "未找到 WinGet。请从 Microsoft Store 安装或更新「应用安装程序」。";
+                return updates;
+            }
+            ProcessRunResult run = ProcessRunner.Run(WinGetPath, "upgrade --disable-interactivity", 45000, Encoding.UTF8);
+            if (run.TimedOut)
+            {
+                error = "WinGet 检查超时。请检查网络或代理后重试。";
+                return updates;
+            }
+            if (run.ExitCode != 0 && run.ExitCode != unchecked((int)0x8A15002B))
+            {
+                error = "无法检查 WinGet 更新（0x" + run.ExitCode.ToString("X8") +
+                    "）。请在终端运行 winget upgrade，检查源和协议提示。";
+                return updates;
+            }
+            return ParseUpdates(run.Output.ToString());
+        }
+
+        internal static List<SoftwareUpdate> ParseUpdates(string output)
+        {
+            List<SoftwareUpdate> updates = new List<SoftwareUpdate>();
+            bool table = false;
+            foreach (string line in output.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string text = line.TrimEnd();
+                if (text.Length > 4 && text.Trim('-').Length == 0)
+                {
+                    table = true;
+                    continue;
+                }
+                Match match = PackageRow.Match(text);
+                if (!table || !match.Success || match.Groups[2].Value.EndsWith("...", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                SoftwareUpdate update = new SoftwareUpdate
+                {
+                    Name = match.Groups[1].Value.Trim(),
+                    Id = match.Groups[2].Value,
+                    CurrentVersion = match.Groups[3].Value,
+                    AvailableVersion = match.Groups[4].Value,
+                    Source = match.Groups[5].Value
+                };
+                if (!updates.Exists(delegate(SoftwareUpdate item)
+                    { return item.Id == update.Id && item.Source == update.Source; }))
+                {
+                    updates.Add(update);
+                }
+            }
+            return updates;
+        }
+
+        public static string Install(SoftwareUpdate update)
+        {
+            if (!Regex.IsMatch(update.Id, @"\A[A-Za-z0-9][A-Za-z0-9._+\-]*\z") ||
+                !Regex.IsMatch(update.AvailableVersion, @"\A[A-Za-z0-9][A-Za-z0-9._+:~\-]*\z") ||
+                (update.Source != "winget" && update.Source != "msstore"))
+            {
+                return "包标识不受支持";
+            }
+            ProcessRunResult run = ProcessRunner.Run(
+                WinGetPath, "upgrade --id " + update.Id + " --exact --source " + update.Source +
+                " --version " + update.AvailableVersion + " --interactive --disable-interactivity", 1200000, Encoding.UTF8);
+            if (run.TimedOut)
+            {
+                return "超时，请核对安装器状态";
+            }
+            if (run.ExitCode == 0)
+            {
+                return "更新完成";
+            }
+            if (run.ExitCode == 3010 || run.ExitCode == 1641 || run.ExitCode == unchecked((int)0x8A150109))
+            {
+                return "重启后完成安装";
+            }
+            if (run.ExitCode == unchecked((int)0x8A15010A))
+            {
+                return "需要重启后重试";
+            }
+            return "更新未完成（0x" + run.ExitCode.ToString("X8") + "）";
+        }
+    }
+
     internal sealed class UninstallLaunchResult
     {
         public bool Started;
@@ -4786,13 +5125,10 @@ namespace PcManagerLite
             }
         }
 
-        public static bool ForceRemove(
-            InstalledProgram program,
-            bool deleteInstallFolder,
-            out string message)
+        public static bool RemoveUninstallEntry(InstalledProgram program, out string message)
         {
             message = String.Empty;
-            if (program == null || String.IsNullOrWhiteSpace(program.KeyName))
+            if (program == null || program.CanUninstall || String.IsNullOrWhiteSpace(program.KeyName))
             {
                 message = "没有可删除的注册表卸载项。";
                 return false;
@@ -4819,81 +5155,9 @@ namespace PcManagerLite
                 return false;
             }
 
-            string folderMessage = String.Empty;
-            if (deleteInstallFolder)
-            {
-                SafeDeleteInstallFolder(program, out folderMessage);
-            }
-            message = String.Format(
-                "已移除「{0}」的卸载登记{1}。",
-                program.Name,
-                String.IsNullOrWhiteSpace(folderMessage) ? "" : "；" + folderMessage);
-            FileLogger.Write("强制移除程序: " + program.Name + " / " + message);
+            message = String.Format("已移除「{0}」的失效卸载登记。", program.Name);
+            FileLogger.Write(message);
             return true;
-        }
-
-        private static void SafeDeleteInstallFolder(
-            InstalledProgram program,
-            out string message)
-        {
-            message = String.Empty;
-            string raw = program.InstallLocation;
-            if (String.IsNullOrWhiteSpace(raw))
-            {
-                message = "安装目录未登记，未删除文件";
-                return;
-            }
-            try
-            {
-                string full = Path.GetFullPath(raw.Trim().Trim('"')).TrimEnd('\\');
-                string root = Path.GetPathRoot(full);
-                if (String.IsNullOrWhiteSpace(root) ||
-                    String.Equals(
-                        full.TrimEnd('\\'),
-                        root.TrimEnd('\\'),
-                        StringComparison.OrdinalIgnoreCase) ||
-                    !Directory.Exists(full))
-                {
-                    message = "安装目录不可用，未删除文件";
-                    return;
-                }
-                string[] protectedPaths =
-                {
-                    Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-                    Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + @"\Downloads"
-                };
-                foreach (string protectedPath in protectedPaths)
-                {
-                    if (!String.IsNullOrWhiteSpace(protectedPath) &&
-                        String.Equals(
-                            full.TrimEnd('\\'),
-                            protectedPath.TrimEnd('\\'),
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        message = "安装目录属于系统目录，未删除文件";
-                        return;
-                    }
-                }
-                if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
-                {
-                    message = "安装目录是符号链接，未删除文件";
-                    return;
-                }
-                Directory.Delete(full, true);
-                message = "已删除安装目录";
-            }
-            catch (Exception ex)
-            {
-                message = "删除安装目录失败：" + ex.Message;
-            }
         }
 
         public static bool OpenInstallLocation(InstalledProgram program, out string error)
