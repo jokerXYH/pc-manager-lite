@@ -79,6 +79,7 @@ New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
 $sources = @(
     (Join-Path $root "src\ManagerServices.cs"),
+    (Join-Path $root "src\WifiRepair.cs"),
     (Join-Path $root "src\ManagerUi.cs"),
     $assemblyInfo
 )

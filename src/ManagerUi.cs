@@ -3743,8 +3743,8 @@ namespace PcManagerLite
                 Ui.BuildPageHeader(
                     "网络修复",
                     "区分 Windows 代理、直连和域名解析问题，再选择对应修复。",
-                    null,
-                    null),
+                    "Wi-Fi 一键修复",
+                    delegate { OpenWifiRepair(); }),
                 0,
                 0);
 
@@ -3927,6 +3927,19 @@ namespace PcManagerLite
         {
             _report = NetworkDiagnostics.ReadAdapter();
             ApplyReport(_report);
+        }
+
+        private void OpenWifiRepair()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            using (WifiRepairDialog dialog = new WifiRepairDialog())
+            {
+                dialog.ShowDialog(this);
+            }
+            RefreshAdapter();
         }
 
         public void ApplyReport(NetworkReport report)
@@ -4166,6 +4179,195 @@ namespace PcManagerLite
             catch
             {
             }
+        }
+    }
+
+    internal sealed class WifiRepairDialog : Form
+    {
+        private readonly ComboBox _profiles;
+        private readonly Label _status;
+        private readonly TextBox _details;
+        private readonly Button _repair;
+        private bool _repairing;
+        private int _historyRequest;
+
+        public WifiRepairDialog()
+        {
+            Text = "Wi-Fi 一键修复";
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(670, 390);
+            MinimumSize = new Size(485, 310);
+            ShowInTaskbar = false;
+            Font = Palette.Body;
+            BackColor = Palette.Canvas;
+            HandleCreated += delegate { NativeSystem.ApplyWindowTheme(Handle, Palette.IsDark); };
+
+            TableLayoutPanel layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                Padding = new Padding(16),
+                ColumnCount = 1,
+                RowCount = 5
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+            Controls.Add(layout);
+
+            Label caption = Ui.Label("选择已保存的 Wi-Fi", Palette.SectionTitle, Palette.Ink, ContentAlignment.MiddleLeft);
+            caption.Dock = DockStyle.Fill;
+            layout.Controls.Add(caption, 0, 0);
+            _profiles = new ComboBox
+            {
+                Dock = DockStyle.Fill,
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                AccessibleName = "已保存的 Wi-Fi",
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                Enabled = false
+            };
+            _profiles.SelectedIndexChanged += delegate { ShowHistory(); };
+            layout.Controls.Add(_profiles, 0, 1);
+
+            _status = Ui.Label("正在读取 Windows 已保存的网络…", Palette.Body, Palette.Muted,
+                ContentAlignment.MiddleLeft);
+            _status.Dock = DockStyle.Fill;
+            _status.AutoEllipsis = true;
+            layout.Controls.Add(_status, 0, 2);
+            _details = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Multiline = true,
+                ReadOnly = true,
+                ScrollBars = ScrollBars.Vertical,
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                AccessibleName = "连接历史和修复结果",
+                Text = "修复时可能切换当前 Wi-Fi。Windows 会使用已经保存的连接配置。"
+            };
+            layout.Controls.Add(_details, 0, 3);
+
+            FlowLayoutPanel actions = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false
+            };
+            _repair = Ui.CreateButton("一键修复", true);
+            _repair.Width = 105;
+            _repair.Enabled = false;
+            _repair.Click += delegate { RepairSelection(); };
+            Button windows = Ui.CreateButton("Windows Wi-Fi 设置", false);
+            windows.Width = 160;
+            windows.Click += delegate
+            {
+                try { Process.Start("ms-settings:network-wifi"); }
+                catch { _status.Text = "请在 Windows 设置中打开「网络和 Internet → Wi-Fi」。"; }
+            };
+            actions.Controls.Add(_repair);
+            actions.Controls.Add(windows);
+            layout.Controls.Add(actions, 0, 4);
+            Shown += delegate { LoadProfiles(); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (_repairing && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                }
+            };
+        }
+
+        private void LoadProfiles()
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    List<SavedWifi> profiles = WifiRepair.ListProfiles();
+                    Post(delegate
+                    {
+                        _profiles.Items.AddRange(profiles.ToArray());
+                        _profiles.Enabled = profiles.Count > 0;
+                        _status.Text = profiles.Count > 0 ? "选择要检查的 Wi-Fi。" :
+                            "没有已保存的 Wi-Fi。请先在 Windows 设置中连接一次。";
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Post(delegate { _status.Text = "无法读取已保存的网络：" + ex.Message; });
+                }
+            });
+        }
+
+        private void ShowHistory()
+        {
+            SavedWifi profile = _profiles.SelectedItem as SavedWifi;
+            _repair.Enabled = profile != null && !_repairing;
+            if (profile == null)
+            {
+                return;
+            }
+            int request = ++_historyRequest;
+            _status.Text = "正在读取连接记录…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string history;
+                try { history = WifiRepair.Describe(profile); }
+                catch (Exception ex) { history = "无法读取 Windows WLAN 记录：" + ex.Message; }
+                Post(delegate
+                {
+                    if (request == _historyRequest)
+                    {
+                        _status.Text = "点击修复会连接到「" + profile.Name + "」，可能切换当前 Wi-Fi。";
+                        _details.Text = history;
+                    }
+                });
+            });
+        }
+
+        private void RepairSelection()
+        {
+            SavedWifi profile = _profiles.SelectedItem as SavedWifi;
+            if (profile == null || _repairing)
+            {
+                return;
+            }
+            _historyRequest++;
+            _repairing = true;
+            _repair.Enabled = false;
+            _profiles.Enabled = false;
+            _status.Text = "正在检查「" + profile.Name + "」…";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string result;
+                try
+                {
+                    result = WifiRepair.Repair(profile, delegate(string stage)
+                    {
+                        Post(delegate { _status.Text = stage; });
+                    });
+                }
+                catch (Exception ex)
+                {
+                    result = "Wi-Fi 修复未完成：" + ex.Message;
+                }
+                Post(delegate
+                {
+                    _repairing = false;
+                    _repair.Enabled = true;
+                    _profiles.Enabled = true;
+                    _status.Text = "「" + profile.Name + "」复查结果";
+                    _details.Text = result;
+                });
+            });
+        }
+
+        private void Post(Action action)
+        {
+            try { BeginInvoke(action); }
+            catch (InvalidOperationException) { }
         }
     }
 
