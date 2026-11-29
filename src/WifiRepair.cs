@@ -26,11 +26,25 @@ namespace PcManagerLite
         }
     }
 
+    internal sealed class WifiRepairReport
+    {
+        public string Title;
+        public string Link = "尚未确认";
+        public string Address = "等待无线连接";
+        public string Internet = "等待 IP 和网关";
+        public string Action;
+        public string Details;
+        public string Recovery;
+        public bool KeepConnection;
+        public bool InternetVerified;
+    }
+
     internal static class WifiRepair
     {
         private const string WlanLog = "Microsoft-Windows-WLAN-AutoConfig/Operational";
         private const int ConnectedState = 1;
         private const int ListHeaderSize = 8;
+        private const string NetworkUnavailable = "163851";
 
         public static List<SavedWifi> ListProfiles()
         {
@@ -115,98 +129,209 @@ namespace PcManagerLite
                 connected, failed, disconnected, driver) + recent.ToString();
         }
 
-        public static string Repair(SavedWifi profile, Action<string> progress)
+        public static WifiRepairReport Repair(SavedWifi profile, Action<string> progress)
         {
-            bool driverDisconnected;
-            string result = RepairOnce(profile, progress, out driverDisconnected);
-            if (!driverDisconnected)
-            {
-                return result;
-            }
-            progress("Windows 记录到驱动断开，正在尝试重连一次…");
-            return RepairOnce(profile, progress, out driverDisconnected);
-        }
-
-        private static string RepairOnce(SavedWifi profile, Action<string> progress, out bool driverDisconnected)
-        {
-            driverDisconnected = false;
-            DateTime started = DateTime.Now;
+            WifiRepairReport report = new WifiRepairReport();
             IntPtr handle = Open();
             try
             {
-                if (!IsConnected(handle, profile))
+                string previous = CurrentProfile(handle, profile.InterfaceId);
+                bool switchRequested = false;
+                try
                 {
-                    progress("正在用 Windows 已保存的配置连接…");
-                    Guid id = profile.InterfaceId;
-                    ConnectionParameters parameters = new ConnectionParameters { Profile = profile.Name, BssType = 3 };
-                    DateTime requested = DateTime.Now;
-                    Check(WlanConnect(handle, ref id, ref parameters, IntPtr.Zero));
-                    Stopwatch timer = Stopwatch.StartNew();
-                    while (timer.ElapsedMilliseconds < 20000 && !IsConnected(handle, profile))
+                    RunRepair(handle, profile, progress, report, ref switchRequested);
+                }
+                catch (Exception ex)
+                {
+                    report.KeepConnection = false;
+                    report.InternetVerified = false;
+                    report.Title = "检测未完成";
+                    report.Action = ex.Message;
+                }
+                finally
+                {
+                    if (!report.KeepConnection && switchRequested &&
+                        !String.IsNullOrWhiteSpace(previous) && previous != profile.Name)
                     {
-                        WifiEvent recent = ReadEvents(id, 24, requested).Find(
-                            delegate(WifiEvent item) { return item.Profile == profile.Name; });
-                        if (recent != null && recent.Id == 8002)
-                        {
-                            return "Windows 未能连上此 Wi-Fi。" +
-                                (recent.Reason.Length == 0 ? "请检查路由器和保存的配置。" : "\r\n" + recent.Reason);
-                        }
-                        Thread.Sleep(500);
-                    }
-                    if (!IsConnected(handle, profile))
-                    {
-                        WifiEvent last = LatestForProfile(profile, requested);
-                        if (last != null && last.Id == 8003)
-                        {
-                            return LostConnection(last, out driverDisconnected);
-                        }
-                        return "未能确认已连上此 Wi-Fi。请检查网络是否在附近，或在 Windows 设置里重新连接。";
+                        progress("正在恢复修复前的 Wi-Fi…");
+                        report.Recovery = RestorePrevious(handle, profile, previous);
                     }
                 }
-
-                progress("Wi-Fi 已连接，正在检查此网卡的 IP 和网关…");
-                bool ready = WaitForAddress(handle, profile, 7);
-                if (!ready && !IsConnected(handle, profile))
-                {
-                    return LostConnection(LatestForProfile(profile, started), out driverDisconnected);
-                }
-                NetworkInterface adapter = FindAdapter(profile.InterfaceId);
-                if (!ready && adapter != null)
-                {
-                    IPv4InterfaceProperties ipv4 = adapter.GetIPProperties().GetIPv4Properties();
-                    if (ipv4 != null && ipv4.IsDhcpEnabled && CanRenew(adapter.Name))
-                    {
-                        progress("尚未取得可用地址，正在为此 Wi-Fi 网卡续租 DHCP…");
-                        ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "ipconfig.exe"),
-                            "/renew \"" + adapter.Name + "\"", 12000);
-                        ready = WaitForAddress(handle, profile, 5);
-                    }
-                }
-                if (!ready)
-                {
-                    return !IsConnected(handle, profile)
-                        ? LostConnection(LatestForProfile(profile, started), out driverDisconnected) :
-                        "Wi-Fi 已连接，但此网卡仍缺少可用 IP 或默认网关。请检查路由器的 DHCP 或此网卡的静态地址。";
-                }
-
-                progress("已取得 IP 和网关，观察连接是否立即断开…");
-                Stopwatch stability = Stopwatch.StartNew();
-                while (stability.ElapsedMilliseconds < 3500)
-                {
-                    if (!IsConnected(handle, profile))
-                    {
-                        return LostConnection(LatestForProfile(profile, started), out driverDisconnected);
-                    }
-                    Thread.Sleep(500);
-                }
-                return HasAddress(FindAdapter(profile.InterfaceId))
-                    ? "Wi-Fi 已连接，取得 IP 和默认网关，短时复查通过。若网页仍无法打开，请运行网络检测。"
-                    : "Wi-Fi 已连接，但复查时 IP 或默认网关丢失。请检查路由器的 DHCP。";
+                return report;
             }
             finally
             {
                 WlanCloseHandle(handle, IntPtr.Zero);
             }
+        }
+
+        private static void RunRepair(IntPtr handle, SavedWifi profile, Action<string> progress,
+            WifiRepairReport report, ref bool switchRequested)
+        {
+            if (!IsConnected(handle, profile))
+            {
+                progress("正在连接所选 Wi-Fi · 1/3");
+                WifiEvent failure = ConnectAndWait(handle, profile, ref switchRequested);
+                if (CanRetryConnection(failure))
+                {
+                    progress("Windows 暂未连上目标，正在重试一次…");
+                    Thread.Sleep(1400);
+                    failure = ConnectAndWait(handle, profile, ref switchRequested);
+                }
+                if (!IsConnected(handle, profile))
+                {
+                    report.Link = failure != null && failure.Reason.Length > 0 ? failure.Reason : "等待连接超时";
+                    report.Title = failure != null && failure.ReasonCode == NetworkUnavailable
+                        ? "当前找不到这个 Wi-Fi" : "没有连上这个 Wi-Fi";
+                    report.Action = failure != null && failure.ReasonCode == NetworkUnavailable
+                        ? "把电脑靠近路由器，再用手机确认它是否能搜索到同名 Wi-Fi。"
+                        : "根据上面的 Windows 原因检查无线信号、路由器和已保存的连接配置。";
+                    return;
+                }
+            }
+
+            report.Link = "已连上所选 Wi-Fi";
+            progress("正在等待 IP 和默认网关 · 2/3");
+            LeaseStatus lease = WaitForAddress(handle, profile, 10);
+            if (!lease.HasRoute && IsConnected(handle, profile) && lease.Dhcp && CanRenew(lease.Adapter))
+            {
+                progress("尚无可用地址，正在为这张 Wi-Fi 网卡续租 DHCP…");
+                ProcessRunResult renew = ProcessRunner.Run(Path.Combine(Environment.SystemDirectory, "ipconfig.exe"),
+                    "/renew \"" + lease.Adapter + "\"", 16000);
+                report.Details = renew.TimedOut ? "DHCP 续租命令超时。" :
+                    "DHCP 续租命令退出码：" + renew.ExitCode + "。";
+                lease = WaitForAddress(handle, profile, 5);
+            }
+            if (!IsConnected(handle, profile))
+            {
+                ReportLinkDrop(handle, profile, report);
+                return;
+            }
+            if (!lease.HasRoute)
+            {
+                report.Title = lease.Dhcp && String.IsNullOrEmpty(lease.ValidAddress)
+                    ? "未取得 DHCP 地址" : "IP 或网关未就绪";
+                report.Address = !String.IsNullOrEmpty(lease.ValidAddress) ? lease.ValidAddress + " · 缺少默认网关" :
+                    String.IsNullOrEmpty(lease.AutomaticAddress) ? "无可用 IP / 默认网关" :
+                    lease.AutomaticAddress + " · Windows 临时地址";
+                report.Action = lease.Dhcp
+                    ? "请用手机关闭移动数据后连同一 Wi-Fi。手机也拿不到地址时，请检查路由器的 DHCP、地址池和中继配置。"
+                    : "此网卡使用手动 IP 配置。请让网络管理员核对 IP、子网掩码和默认网关。";
+                return;
+            }
+
+            report.Address = lease.ValidAddress + " · 网关 " + lease.Gateway;
+            progress("正在验证这张 Wi-Fi 的 HTTPS 访问 · 3/3");
+            CheckInternet(lease, report);
+            if (!IsConnected(handle, profile))
+            {
+                ReportLinkDrop(handle, profile, report);
+                return;
+            }
+            if (report.KeepConnection)
+            {
+                if (report.InternetVerified)
+                {
+                    progress("HTTPS 已通过，正在观察短时掉线…");
+                }
+                Stopwatch observe = Stopwatch.StartNew();
+                do
+                {
+                    if (!IsConnected(handle, profile))
+                    {
+                        ReportLinkDrop(handle, profile, report);
+                        return;
+                    }
+                    if (!ReadLease(profile.InterfaceId).HasRoute)
+                    {
+                        report.KeepConnection = false;
+                        report.InternetVerified = false;
+                        report.Title = "复查时丢失 IP 或网关";
+                        report.Address = "地址或默认网关已失效";
+                        report.Internet = "连接状态已变化";
+                        report.Action = "请检查路由器的 DHCP 和无线连接稳定性。";
+                        return;
+                    }
+                    if (!report.InternetVerified || observe.Elapsed.TotalSeconds >= 8)
+                    {
+                        break;
+                    }
+                    Thread.Sleep(600);
+                }
+                while (true);
+            }
+        }
+
+        private static WifiEvent ConnectAndWait(IntPtr handle, SavedWifi profile, ref bool switchRequested)
+        {
+            DateTime requested = DateTime.Now;
+            RequestConnection(handle, profile.InterfaceId, profile.Name);
+            switchRequested = true;
+            Stopwatch timer = Stopwatch.StartNew();
+            WifiEvent recent = null;
+            while (timer.Elapsed.TotalSeconds < 17)
+            {
+                if (IsConnected(handle, profile))
+                {
+                    return null;
+                }
+                recent = LatestForProfile(profile, requested);
+                if (recent != null && recent.Id == 8002)
+                {
+                    return recent;
+                }
+                Thread.Sleep(400);
+            }
+            return recent;
+        }
+
+        private static bool CanRetryConnection(WifiEvent failure)
+        {
+            return failure != null &&
+                ((failure.Id == 8002 && failure.ReasonCode == NetworkUnavailable) ||
+                 (failure.Id == 8003 && failure.ReasonCode == "0"));
+        }
+
+        private static void RequestConnection(IntPtr handle, Guid id, string profile)
+        {
+            ConnectionParameters parameters = new ConnectionParameters { Profile = profile, BssType = 3 };
+            Check(WlanConnect(handle, ref id, ref parameters, IntPtr.Zero));
+        }
+
+        private static string RestorePrevious(IntPtr handle, SavedWifi target, string previous)
+        {
+            try
+            {
+                string current = CurrentProfile(handle, target.InterfaceId);
+                if (current == previous)
+                {
+                    return "原 Wi-Fi 已连接。";
+                }
+                if (current != null && current != target.Name)
+                {
+                    return "系统已切换到其他 Wi-Fi，当前连接已保留。";
+                }
+                RequestConnection(handle, target.InterfaceId, previous);
+                Stopwatch timer = Stopwatch.StartNew();
+                while (timer.Elapsed.TotalSeconds < 10)
+                {
+                    current = CurrentProfile(handle, target.InterfaceId);
+                    if (current == previous)
+                    {
+                        return "已切回原 Wi-Fi。";
+                    }
+                    if (current != null && current != target.Name)
+                    {
+                        return "系统已切换到其他 Wi-Fi，当前连接已保留。";
+                    }
+                    Thread.Sleep(400);
+                }
+            }
+            catch (Exception ex)
+            {
+                return "切回原 Wi-Fi 失败：" + ex.Message;
+            }
+            return "未能确认切回原 Wi-Fi，请在 Windows Wi-Fi 列表中核对。";
         }
 
         private static WifiEvent LatestForProfile(SavedWifi profile, DateTime since)
@@ -215,71 +340,174 @@ namespace PcManagerLite
                 delegate(WifiEvent item) { return item.Profile == profile.Name; });
         }
 
-        private static string LostConnection(WifiEvent last, out bool driverDisconnected)
+        private static void ReportLinkDrop(IntPtr handle, SavedWifi profile, WifiRepairReport report)
         {
-            driverDisconnected = last != null && last.Id == 8003 && last.ReasonCode == "0";
-            return "Wi-Fi 连接后再次断开。" + (last != null && last.Id == 8003 && last.Reason.Length > 0
-                ? "\r\nWindows 记录：" + last.Reason : String.Empty);
+            WifiEvent last = LatestForProfile(profile, DateTime.Now.AddMinutes(-1));
+            report.KeepConnection = false;
+            report.InternetVerified = false;
+            report.Title = "目标 Wi-Fi 在检测过程中断开";
+            report.Link = last != null && last.Id == 8003 && last.Reason.Length > 0
+                ? last.Reason : "目标连接已中断";
+            report.Address = "连接已断开";
+            report.Internet = "检测中断";
+            report.Action = "请在路由器附近再试一次，并查看连接记录中的断开原因。";
+            string current = CurrentProfile(handle, profile.InterfaceId);
+            if (current != null && current != profile.Name)
+            {
+                report.Action = "Windows 已切到另一张 Wi-Fi。请重新选择并检测目标网络。";
+            }
         }
 
-        private static bool WaitForAddress(IntPtr handle, SavedWifi profile, int seconds)
+        private static LeaseStatus WaitForAddress(IntPtr handle, SavedWifi profile, int seconds)
         {
             Stopwatch timer = Stopwatch.StartNew();
+            LeaseStatus lease = new LeaseStatus();
             do
             {
                 if (!IsConnected(handle, profile))
                 {
-                    return false;
+                    return lease;
                 }
-                if (HasAddress(FindAdapter(profile.InterfaceId)))
+                lease = ReadLease(profile.InterfaceId);
+                if (lease.HasRoute)
                 {
-                    return true;
+                    return lease;
                 }
-                Thread.Sleep(500);
+                Thread.Sleep(400);
             }
             while (timer.Elapsed.TotalSeconds < seconds);
-            return false;
+            return lease;
         }
 
         internal static bool CanRenew(string adapter)
         {
-            if (String.IsNullOrWhiteSpace(adapter) || adapter[0] == '/' || adapter[0] == '-' ||
-                adapter.IndexOfAny(new char[] { '"', '*', '?', '\\', '\r', '\n', '\0' }) >= 0)
-            {
-                return false;
-            }
-            return true;
+            return !String.IsNullOrWhiteSpace(adapter) && adapter[0] != '/' && adapter[0] != '-' &&
+                adapter.IndexOfAny(new char[] { '"', '*', '?', '\\', '\r', '\n', '\0' }) < 0;
         }
 
-        private static bool HasAddress(NetworkInterface adapter)
+        private static LeaseStatus ReadLease(Guid id)
         {
+            LeaseStatus lease = new LeaseStatus();
+            NetworkInterface adapter = FindAdapter(id);
             if (adapter == null || adapter.OperationalStatus != OperationalStatus.Up)
             {
-                return false;
+                return lease;
             }
+            lease.Adapter = adapter.Name;
             IPInterfaceProperties properties = adapter.GetIPProperties();
+            IPv4InterfaceProperties ipv4 = properties.GetIPv4Properties();
+            lease.Dhcp = ipv4 != null && ipv4.IsDhcpEnabled;
             foreach (UnicastIPAddressInformation address in properties.UnicastAddresses)
             {
                 IPAddress ip = address.Address;
-                bool ipv4 = ip.AddressFamily == AddressFamily.InterNetwork;
+                bool isV4 = ip.AddressFamily == AddressFamily.InterNetwork;
                 byte[] bytes = ip.GetAddressBytes();
+                if (isV4 && bytes[0] == 169 && bytes[1] == 254)
+                {
+                    lease.AutomaticAddress = ip.ToString();
+                    continue;
+                }
                 if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) ||
-                    ip.IsIPv6LinkLocal || (ipv4 && bytes[0] == 169 && bytes[1] == 254))
+                    ip.IsIPv6LinkLocal || address.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Tentative ||
+                    address.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Duplicate)
                 {
                     continue;
                 }
+                if (lease.ValidAddress == null)
+                {
+                    lease.ValidAddress = ip.ToString();
+                }
                 foreach (GatewayIPAddressInformation gateway in properties.GatewayAddresses)
                 {
-                    if (gateway.Address.AddressFamily == ip.AddressFamily &&
-                        !gateway.Address.Equals(IPAddress.Any) && !gateway.Address.Equals(IPAddress.IPv6Any))
+                    if (gateway.Address.AddressFamily != ip.AddressFamily ||
+                        gateway.Address.Equals(IPAddress.Any) || gateway.Address.Equals(IPAddress.IPv6Any))
                     {
-                        return true;
+                        continue;
                     }
+                    if (isV4 || !lease.HasRoute)
+                    {
+                        lease.ValidAddress = ip.ToString();
+                        lease.Gateway = gateway.Address.ToString();
+                        lease.ProbeAddress = ip;
+                    }
+                    break;
                 }
             }
-            return false;
+            return lease;
         }
 
+        private static void CheckInternet(LeaseStatus lease, WifiRepairReport report)
+        {
+            string curl = Path.Combine(Environment.SystemDirectory, "curl.exe");
+            if (!File.Exists(curl))
+            {
+                report.KeepConnection = true;
+                report.Title = "已获取 IP 和网关";
+                report.Internet = "当前 Windows 缺少直连检测工具";
+                report.Action = "可在浏览器验证，或返回网络修复页检查 HTTPS。";
+                return;
+            }
+
+            string options = "--disable --noproxy \"*\" --silent --connect-timeout 3 --max-time 5 --interface \"" +
+                lease.ProbeAddress + "\"" +
+                (lease.ProbeAddress.AddressFamily == AddressFamily.InterNetwork ? " -4" : " -6");
+            int dnsFailures = 0;
+            foreach (string url in new string[] { "https://jokerx.top/", "https://www.microsoft.com/" })
+            {
+                ProcessRunResult run = ProcessRunner.Run(curl, options +
+                    " --head --output NUL --write-out \"%{http_code}\" " + url, 6000);
+                int status;
+                if (run.ExitCode == 0 && Int32.TryParse(run.Output.ToString().Trim(), out status) &&
+                    status >= 200 && status <= 599 && status != 511)
+                {
+                    report.KeepConnection = true;
+                    report.InternetVerified = true;
+                    report.Title = "Wi-Fi 已通过互联网检测";
+                    report.Internet = "此 Wi-Fi 的 HTTPS 直连可用";
+                    report.Action = "如果只有某个应用无法上网，可返回网络修复页检查 Windows 代理。";
+                    return;
+                }
+                if (run.ExitCode == 6)
+                {
+                    dnsFailures++;
+                }
+            }
+
+            ProcessRunResult portal = ProcessRunner.Run(curl, options +
+                " --max-filesize 4096 --write-out \"\\n%{http_code}\" http://www.msftconnecttest.com/connecttest.txt", 6000);
+            string response = portal.Output.ToString().TrimEnd();
+            int split = response.LastIndexOf('\n');
+            int httpStatus = 0;
+            Int32.TryParse(response.Substring(split + 1).Trim(), out httpStatus);
+            bool mayNeedLogin = portal.ExitCode == 0 &&
+                ((httpStatus >= 300 && httpStatus < 400) || httpStatus == 511 ||
+                 (httpStatus == 200 && split >= 0 &&
+                  response.Substring(0, split).IndexOf("<html", StringComparison.OrdinalIgnoreCase) >= 0));
+            if (mayNeedLogin)
+            {
+                report.KeepConnection = true;
+                report.Title = "Wi-Fi 可能需要网页认证";
+                report.Internet = "连通性检查被重定向或返回了网页";
+                report.Action = "请打开 Windows 的网络登录提示，完成认证后再测。";
+            }
+            else
+            {
+                report.Title = dnsFailures == 2 ? "已取得 IP，但域名解析失败" : "已取得 IP，但 HTTPS 未通过";
+                report.Internet = dnsFailures == 2 ? "两个检测站点的域名均未解析" : "两个检测站点均未建立 HTTPS";
+                report.Action = "请确认同一 Wi-Fi 的其他设备是否能打开网页，再检查路由器的外网或 DNS。";
+            }
+        }
+
+        private sealed class LeaseStatus
+        {
+            public string Adapter;
+            public bool Dhcp;
+            public string AutomaticAddress;
+            public string ValidAddress;
+            public string Gateway;
+            public IPAddress ProbeAddress;
+            public bool HasRoute { get { return ProbeAddress != null; } }
+        }
         private static NetworkInterface FindAdapter(Guid id)
         {
             foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
@@ -295,17 +523,23 @@ namespace PcManagerLite
 
         private static bool IsConnected(IntPtr handle, SavedWifi profile)
         {
+            return CurrentProfile(handle, profile.InterfaceId) == profile.Name;
+        }
+
+        private static string CurrentProfile(IntPtr handle, Guid id)
+        {
             foreach (InterfaceInfo adapter in GetInterfaces(handle))
             {
-                if (adapter.Id != profile.InterfaceId || adapter.State != ConnectedState)
+                if (adapter.Id != id || adapter.State != ConnectedState)
                 {
                     continue;
                 }
                 List<WifiEvent> recent = ReadEvents(adapter.Id, 48, DateTime.MinValue);
                 WifiEvent last = recent.Find(delegate(WifiEvent item) { return item.Id != 8002; });
-                return last != null && last.Id == 8001 && last.Profile == profile.Name;
+                return last != null && last.Id == 8001 && !String.IsNullOrEmpty(last.Profile)
+                    ? last.Profile : null;
             }
-            return false;
+            return null;
         }
 
         private static List<WifiEvent> ReadEvents(Guid adapter, int limit, DateTime since)

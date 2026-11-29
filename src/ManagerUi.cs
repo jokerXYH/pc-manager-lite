@@ -4185,18 +4185,25 @@ namespace PcManagerLite
     internal sealed class WifiRepairDialog : Form
     {
         private readonly ComboBox _profiles;
+        private readonly Label _headline;
         private readonly Label _status;
-        private readonly TextBox _details;
+        private readonly Label _wifi;
+        private readonly Label _address;
+        private readonly Label _internet;
+        private readonly Label _guidance;
         private readonly Button _repair;
+        private readonly Button _historyButton;
+        private readonly Button _settings;
         private bool _repairing;
         private int _historyRequest;
+        private string _history;
 
         public WifiRepairDialog()
         {
-            Text = "Wi-Fi 一键修复";
+            Text = "Wi-Fi 诊断与修复";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(670, 390);
-            MinimumSize = new Size(485, 310);
+            ClientSize = new Size(708, 462);
+            MinimumSize = new Size(540, 480);
             ShowInTaskbar = false;
             Font = Palette.Body;
             BackColor = Palette.Canvas;
@@ -4205,49 +4212,70 @@ namespace PcManagerLite
             TableLayoutPanel layout = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(16),
+                Padding = new Padding(18),
                 ColumnCount = 1,
                 RowCount = 5
             };
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 76F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 130F));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46F));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
             Controls.Add(layout);
 
-            Label caption = Ui.Label("选择已保存的 Wi-Fi", Palette.SectionTitle, Palette.Ink, ContentAlignment.MiddleLeft);
+            TableLayoutPanel picker = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
+            picker.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+            picker.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+            Label caption = Ui.Label("已保存的 Wi-Fi", Palette.SectionTitle, Palette.Ink, ContentAlignment.MiddleLeft);
             caption.Dock = DockStyle.Fill;
-            layout.Controls.Add(caption, 0, 0);
+            picker.Controls.Add(caption, 0, 0);
             _profiles = new ComboBox
             {
                 Dock = DockStyle.Fill,
                 DropDownStyle = ComboBoxStyle.DropDownList,
-                AccessibleName = "已保存的 Wi-Fi",
+                AccessibleName = caption.Text,
                 BackColor = Palette.Card,
                 ForeColor = Palette.Ink,
                 Enabled = false
             };
             _profiles.SelectedIndexChanged += delegate { ShowHistory(); };
-            layout.Controls.Add(_profiles, 0, 1);
+            picker.Controls.Add(_profiles, 0, 1);
+            layout.Controls.Add(picker, 0, 0);
 
-            _status = Ui.Label("正在读取 Windows 已保存的网络…", Palette.Body, Palette.Muted,
-                ContentAlignment.MiddleLeft);
+            TableLayoutPanel summary = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, ColumnCount = 1 };
+            summary.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
+            summary.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            _headline = Ui.Label("检查连接、地址和互联网", Palette.HeroTitle, Palette.Ink, ContentAlignment.MiddleLeft);
+            _headline.Dock = DockStyle.Fill;
+            _headline.Margin = new Padding(0);
+            _headline.AutoEllipsis = true;
+            _status = Ui.Label("正在读取 Windows 已保存的 Wi-Fi…", Palette.Body, Palette.Muted, ContentAlignment.MiddleLeft);
             _status.Dock = DockStyle.Fill;
             _status.AutoEllipsis = true;
-            layout.Controls.Add(_status, 0, 2);
-            _details = new TextBox
+            summary.Controls.Add(_headline, 0, 0);
+            summary.Controls.Add(_status, 0, 1);
+            layout.Controls.Add(summary, 0, 1);
+
+            RoundedPanel stages = new RoundedPanel { Dock = DockStyle.Fill, Padding = new Padding(13, 5, 13, 5) };
+            TableLayoutPanel stageLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 3 };
+            stageLayout.BackColor = Palette.Card;
+            stageLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 128F));
+            stageLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            for (int i = 0; i < 3; i++)
             {
-                Dock = DockStyle.Fill,
-                Multiline = true,
-                ReadOnly = true,
-                ScrollBars = ScrollBars.Vertical,
-                BackColor = Palette.Card,
-                ForeColor = Palette.Ink,
-                AccessibleName = "连接历史和修复结果",
-                Text = "修复时可能切换当前 Wi-Fi。Windows 会使用已经保存的连接配置。"
-            };
-            layout.Controls.Add(_details, 0, 3);
+                stageLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 33.333F));
+            }
+            _wifi = AddStage(stageLayout, 0, "无线连接");
+            _address = AddStage(stageLayout, 1, "IP 与网关");
+            _internet = AddStage(stageLayout, 2, "HTTPS 直连");
+            stages.Controls.Add(stageLayout);
+            layout.Controls.Add(stages, 0, 2);
+
+            _guidance = Ui.Label("修复时可能暂时切换 Wi-Fi。目标网络失败时，会尝试恢复原连接。",
+                Palette.Body, Palette.Muted, ContentAlignment.MiddleLeft);
+            _guidance.Dock = DockStyle.Fill;
+            _guidance.Margin = new Padding(3, 8, 3, 8);
+            layout.Controls.Add(_guidance, 0, 3);
 
             FlowLayoutPanel actions = new FlowLayoutPanel
             {
@@ -4255,19 +4283,27 @@ namespace PcManagerLite
                 FlowDirection = FlowDirection.RightToLeft,
                 WrapContents = false
             };
-            _repair = Ui.CreateButton("一键修复", true);
-            _repair.Width = 105;
+            _repair = Ui.CreateButton("连接并修复", true);
+            _repair.Width = 132;
             _repair.Enabled = false;
             _repair.Click += delegate { RepairSelection(); };
-            Button windows = Ui.CreateButton("Windows Wi-Fi 设置", false);
-            windows.Width = 160;
-            windows.Click += delegate
+            _settings = Ui.CreateButton("Windows Wi-Fi 设置", false);
+            _settings.Width = 151;
+            _settings.Click += delegate
             {
                 try { Process.Start("ms-settings:network-wifi"); }
-                catch { _status.Text = "请在 Windows 设置中打开「网络和 Internet → Wi-Fi」。"; }
+                catch { _status.Text = "请打开 Windows 设置中的「网络和 Internet → Wi-Fi」。"; }
+            };
+            _historyButton = Ui.CreateButton("连接记录", false);
+            _historyButton.Width = 100;
+            _historyButton.Enabled = false;
+            _historyButton.Click += delegate
+            {
+                MessageBox.Show(this, _history, "Windows 连接记录", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
             actions.Controls.Add(_repair);
-            actions.Controls.Add(windows);
+            actions.Controls.Add(_settings);
+            actions.Controls.Add(_historyButton);
             layout.Controls.Add(actions, 0, 4);
             Shown += delegate { LoadProfiles(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
@@ -4277,6 +4313,18 @@ namespace PcManagerLite
                     e.Cancel = true;
                 }
             };
+        }
+
+        private static Label AddStage(TableLayoutPanel layout, int row, string title)
+        {
+            Label name = Ui.Label(title, Palette.BodyBold, Palette.Ink, ContentAlignment.MiddleLeft);
+            name.Dock = DockStyle.Fill;
+            Label value = Ui.Label("等待检测", Palette.Body, Palette.Muted, ContentAlignment.MiddleLeft);
+            value.Dock = DockStyle.Fill;
+            value.AutoEllipsis = true;
+            layout.Controls.Add(name, 0, row);
+            layout.Controls.Add(value, 1, row);
+            return value;
         }
 
         private void LoadProfiles()
@@ -4290,8 +4338,8 @@ namespace PcManagerLite
                     {
                         _profiles.Items.AddRange(profiles.ToArray());
                         _profiles.Enabled = profiles.Count > 0;
-                        _status.Text = profiles.Count > 0 ? "选择要检查的 Wi-Fi。" :
-                            "没有已保存的 Wi-Fi。请先在 Windows 设置中连接一次。";
+                        _status.Text = profiles.Count > 0 ? "请选择有问题的 Wi-Fi。" :
+                            "暂无已保存的 Wi-Fi。请先在 Windows 设置中连接一次。";
                     });
                 }
                 catch (Exception ex)
@@ -4305,12 +4353,18 @@ namespace PcManagerLite
         {
             SavedWifi profile = _profiles.SelectedItem as SavedWifi;
             _repair.Enabled = profile != null && !_repairing;
+            _historyButton.Enabled = false;
+            _history = null;
             if (profile == null)
             {
                 return;
             }
+            ResetStages();
+            _headline.Text = "检查「" + profile.Name + "」";
+            _headline.ForeColor = Palette.Ink;
+            _status.Text = "就绪。点击连接并修复，查看故障发生在哪一步。";
+            _guidance.Text = "修复时可能暂时切换 Wi-Fi。目标网络失败时，会尝试恢复原连接。";
             int request = ++_historyRequest;
-            _status.Text = "正在读取连接记录…";
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string history;
@@ -4320,8 +4374,8 @@ namespace PcManagerLite
                 {
                     if (request == _historyRequest)
                     {
-                        _status.Text = "点击修复会连接到「" + profile.Name + "」，可能切换当前 Wi-Fi。";
-                        _details.Text = history;
+                        _history = history;
+                        _historyButton.Enabled = !_repairing;
                     }
                 });
             });
@@ -4334,14 +4388,19 @@ namespace PcManagerLite
             {
                 return;
             }
-            _historyRequest++;
             _repairing = true;
             _repair.Enabled = false;
             _profiles.Enabled = false;
-            _status.Text = "正在检查「" + profile.Name + "」…";
+            _settings.Enabled = false;
+            _historyButton.Enabled = false;
+            ResetStages();
+            _headline.Text = "正在检测「" + profile.Name + "」";
+            _headline.ForeColor = Palette.Ink;
+            _status.Text = "正在读取连接状态…";
+            _guidance.Text = "如果目标网络仍无法使用，程序会尝试恢复原 Wi-Fi。";
             ThreadPool.QueueUserWorkItem(delegate
             {
-                string result;
+                WifiRepairReport result;
                 try
                 {
                     result = WifiRepair.Repair(profile, delegate(string stage)
@@ -4351,17 +4410,37 @@ namespace PcManagerLite
                 }
                 catch (Exception ex)
                 {
-                    result = "Wi-Fi 修复未完成：" + ex.Message;
+                    result = new WifiRepairReport { Title = "Wi-Fi 检测未完成", Action = ex.Message };
                 }
                 Post(delegate
                 {
                     _repairing = false;
                     _repair.Enabled = true;
                     _profiles.Enabled = true;
-                    _status.Text = "「" + profile.Name + "」复查结果";
-                    _details.Text = result;
+                    _settings.Enabled = true;
+                    _historyButton.Enabled = !String.IsNullOrEmpty(_history);
+                    _headline.Text = result.Title;
+                    _headline.ForeColor = result.InternetVerified ? Palette.Success : Palette.Ink;
+                    _status.Text = String.IsNullOrEmpty(result.Recovery) ? result.Details ?? "检测完成" : result.Recovery;
+                    _wifi.Text = result.Link;
+                    _address.Text = result.Address;
+                    _internet.Text = result.Internet;
+                    _internet.ForeColor = result.InternetVerified ? Palette.Success : Palette.Warning;
+                    _guidance.Text = result.Action;
+                    if (!String.IsNullOrEmpty(result.Recovery) && !String.IsNullOrEmpty(result.Details))
+                    {
+                        _guidance.Text += " " + result.Details;
+                    }
                 });
             });
+        }
+
+        private void ResetStages()
+        {
+            _wifi.Text = "等待检测";
+            _address.Text = "等待无线连接";
+            _internet.Text = "等待 IP 和网关";
+            _internet.ForeColor = Palette.Muted;
         }
 
         private void Post(Action action)
