@@ -4233,11 +4233,19 @@ namespace PcManagerLite
             {
                 Dock = DockStyle.Fill,
                 DropDownStyle = ComboBoxStyle.DropDownList,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                FlatStyle = FlatStyle.Flat,
                 AccessibleName = caption.Text,
                 BackColor = Palette.Card,
                 ForeColor = Palette.Ink,
                 Enabled = false
             };
+            _profiles.HandleCreated += delegate
+            {
+                NativeSystem.ApplyControlTheme(_profiles.Handle, Palette.IsDark, true);
+                _profiles.ItemHeight = TextRenderer.MeasureText("Wi-Fi", _profiles.Font).Height + 2;
+            };
+            _profiles.DrawItem += DrawProfile;
             _profiles.SelectedIndexChanged += delegate { ShowHistory(); };
             picker.Controls.Add(_profiles, 0, 1);
             layout.Controls.Add(picker, 0, 0);
@@ -4287,7 +4295,7 @@ namespace PcManagerLite
             _repair.Width = 132;
             _repair.Enabled = false;
             _repair.Click += delegate { RepairSelection(); };
-            _settings = Ui.CreateButton("Windows Wi-Fi 设置", false);
+            _settings = Ui.CreateButton("系统 Wi-Fi 设置", false);
             _settings.Width = 151;
             _settings.Click += delegate
             {
@@ -4313,6 +4321,28 @@ namespace PcManagerLite
                     e.Cancel = true;
                 }
             };
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+        }
+
+        private void DrawProfile(object sender, DrawItemEventArgs e)
+        {
+            bool hasItem = e.Index >= 0 && e.Index < _profiles.Items.Count;
+            bool selected = (e.State & DrawItemState.Selected) != 0 &&
+                (e.State & DrawItemState.ComboBoxEdit) == 0;
+            using (SolidBrush fill = new SolidBrush(selected ? Palette.SoftBlue : Palette.Card))
+            {
+                e.Graphics.FillRectangle(fill, e.Bounds);
+            }
+            if (hasItem)
+            {
+                Rectangle text = Rectangle.Inflate(e.Bounds, -4, 0);
+                TextRenderer.DrawText(e.Graphics, _profiles.Items[e.Index].ToString(), e.Font, text,
+                    _profiles.Enabled ? Palette.Ink : Palette.Muted,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis |
+                    TextFormatFlags.NoPrefix);
+            }
+            e.DrawFocusRectangle();
         }
 
         private static Label AddStage(TableLayoutPanel layout, int row, string title)

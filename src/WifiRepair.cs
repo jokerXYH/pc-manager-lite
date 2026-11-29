@@ -215,12 +215,16 @@ namespace PcManagerLite
                     String.IsNullOrEmpty(lease.AutomaticAddress) ? "无可用 IP / 默认网关" :
                     lease.AutomaticAddress + " · Windows 临时地址";
                 report.Action = lease.Dhcp
-                    ? "请用手机关闭移动数据后连同一 Wi-Fi。手机也拿不到地址时，请检查路由器的 DHCP、地址池和中继配置。"
+                    ? "同一 Wi-Fi 有多台设备缺地址时，请让管理员查 DHCP 地址池余量，以及出问题的接入点到 DHCP 的桥接或中继。"
                     : "此网卡使用手动 IP 配置。请让网络管理员核对 IP、子网掩码和默认网关。";
                 return;
             }
 
             report.Address = lease.ValidAddress + " · 网关 " + lease.Gateway;
+            if (String.IsNullOrEmpty(report.Details) && lease.DhcpServer != null)
+            {
+                report.Details = "DHCP 服务器 " + lease.DhcpServer;
+            }
             progress("正在验证这张 Wi-Fi 的 HTTPS 访问 · 3/3");
             CheckInternet(lease, report);
             if (!IsConnected(handle, profile))
@@ -397,6 +401,18 @@ namespace PcManagerLite
             IPInterfaceProperties properties = adapter.GetIPProperties();
             IPv4InterfaceProperties ipv4 = properties.GetIPv4Properties();
             lease.Dhcp = ipv4 != null && ipv4.IsDhcpEnabled;
+            if (lease.Dhcp)
+            {
+                foreach (IPAddress server in properties.DhcpServerAddresses)
+                {
+                    if (server.AddressFamily == AddressFamily.InterNetwork &&
+                        !server.Equals(IPAddress.Any) && !server.Equals(IPAddress.Broadcast))
+                    {
+                        lease.DhcpServer = server;
+                        break;
+                    }
+                }
+            }
             foreach (UnicastIPAddressInformation address in properties.UnicastAddresses)
             {
                 IPAddress ip = address.Address;
@@ -506,6 +522,7 @@ namespace PcManagerLite
             public string ValidAddress;
             public string Gateway;
             public IPAddress ProbeAddress;
+            public IPAddress DhcpServer;
             public bool HasRoute { get { return ProbeAddress != null; } }
         }
         private static NetworkInterface FindAdapter(Guid id)
