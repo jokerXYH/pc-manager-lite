@@ -722,7 +722,7 @@ namespace PcManagerLite
 
             Load += delegate
             {
-                FitToWorkingArea();
+                Ui.FitToWorkingArea(this);
                 Navigate(ManagerView.Dashboard);
                 UpdateKnownSystemState();
                 if (startMinimized)
@@ -972,27 +972,6 @@ namespace PcManagerLite
             else
             {
                 Navigate(ManagerView.Dashboard);
-            }
-        }
-
-        private void FitToWorkingArea()
-        {
-            Rectangle area = Screen.FromControl(this).WorkingArea;
-            Size chrome = new Size(Width - ClientSize.Width, Height - ClientSize.Height);
-            int maxWidth = Math.Max(640, area.Width - chrome.Width);
-            int maxHeight = Math.Max(480, area.Height - chrome.Height);
-            Size minimum = MinimumSize;
-            if (minimum.Width > maxWidth || minimum.Height > maxHeight)
-            {
-                MinimumSize = new Size(
-                    Math.Min(minimum.Width, maxWidth),
-                    Math.Min(minimum.Height, maxHeight));
-            }
-            int width = Math.Min(ClientSize.Width, maxWidth);
-            int height = Math.Min(ClientSize.Height, maxHeight);
-            if (width != ClientSize.Width || height != ClientSize.Height)
-            {
-                ClientSize = new Size(width, height);
             }
         }
 
@@ -1804,6 +1783,21 @@ namespace PcManagerLite
             }
         }
 
+        public static void FitToWorkingArea(Form form)
+        {
+            Rectangle area = Screen.FromControl(form.Owner ?? form).WorkingArea;
+            int maxClientWidth = Math.Max(1, area.Width - form.Width + form.ClientSize.Width);
+            int maxClientHeight = Math.Max(1, area.Height - form.Height + form.ClientSize.Height);
+            form.MinimumSize = new Size(Math.Min(form.MinimumSize.Width, area.Width), Math.Min(form.MinimumSize.Height, area.Height));
+            form.ClientSize = new Size(Math.Min(form.ClientSize.Width, maxClientWidth), Math.Min(form.ClientSize.Height, maxClientHeight));
+            if (form.Owner != null)
+            {
+                form.Location = new Point(
+                    Math.Max(area.Left, Math.Min(form.Left, area.Right - form.Width)),
+                    Math.Max(area.Top, Math.Min(form.Top, area.Bottom - form.Height)));
+            }
+        }
+
         public static void CenterOnOwner(Form form, Control owner)
         {
             Form ownerForm = owner.FindForm();
@@ -2081,7 +2075,7 @@ namespace PcManagerLite
         {
             _networkValue.Text = network == null ? "正在读取" : network.Summary;
             _networkValue.ForeColor = network == null ? Palette.Muted : !network.Available ? Palette.Danger :
-                !network.Tested ? Palette.Muted : network.HttpsReachable ? Palette.Success : Palette.Warning;
+                !network.Tested ? Palette.Muted : network.NeedsAttention ? Palette.Warning : Palette.Success;
             _networkCardValue.Text = network == null ? "正在读取" : network.Tested ? network.Summary :
                 network.Available ? network.AdapterName + " · " + network.LinkSpeed : "未连接";
             if (_showCheckResult)
@@ -2165,7 +2159,7 @@ namespace PcManagerLite
         {
             bool networkChecked = network != null && network.Tested;
             int actions = (_hasRecommendedCleanup ? 1 : 0) +
-                (networkChecked && !network.HttpsReachable ? 1 : 0);
+                (networkChecked && network.NeedsAttention ? 1 : 0);
             _checkResult.Text = actions > 0 ? actions + " 项可处理" :
                 _cleanupChecked && networkChecked ? "暂无待处理事项" : "检查未完成";
         }
@@ -2355,8 +2349,12 @@ namespace PcManagerLite
         private readonly Label _summary;
         private readonly Button _scanButton;
         private readonly Button _cleanButton;
+        private readonly Button _previewButton;
+        private readonly Button _recommendedButton;
+        private readonly Button _oldCacheButton;
         private readonly ProgressBar _progress;
         private List<CleanupCategory> _categories;
+        private bool _scanIncomplete;
         private bool _busy;
 
         public CleanupPage()
@@ -2377,9 +2375,10 @@ namespace PcManagerLite
             root.Controls.Add(
                 Ui.BuildPageHeader(
                     "垃圾清理",
-                    "仅处理可重建的临时文件和缓存，不扫描文档、图片或下载目录",
-                    null,
-                    null),
+                    "扫描后勾选要清理的项目，也可单独查找长期未更新的缓存。",
+                    "扫描垃圾",
+                    delegate { Scan(); },
+                    out _scanButton),
                 0,
                 0);
 
@@ -2390,10 +2389,11 @@ namespace PcManagerLite
 
             TableLayoutPanel summaryLayout = new TableLayoutPanel();
             summaryLayout.Dock = DockStyle.Fill;
+            summaryLayout.BackColor = Palette.Card;
             summaryLayout.ColumnCount = 2;
             summaryLayout.RowCount = 2;
             summaryLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            summaryLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 430F));
+            summaryLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 415F));
             summaryLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 65F));
             summaryLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 35F));
 
@@ -2427,29 +2427,29 @@ namespace PcManagerLite
             FlowLayoutPanel buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Fill;
             buttons.FlowDirection = FlowDirection.RightToLeft;
-            buttons.WrapContents = false;
-            buttons.Padding = new Padding(0, 20, 0, 0);
+            buttons.Padding = new Padding(0, 16, 0, 0);
 
-            _cleanButton = Ui.CreateButton("立即清理选中", true);
-            _cleanButton.Width = 122;
+            _cleanButton = Ui.CreateButton("清理选中项", false);
+            _cleanButton.Width = 106;
             _cleanButton.Enabled = false;
             _cleanButton.Click += delegate { CleanSelected(); };
 
-            _scanButton = Ui.CreateButton("扫描垃圾", false);
-            _scanButton.Width = 102;
-            _scanButton.Click += delegate { Scan(); };
-
-            Button preview = Ui.CreateButton("查看范围", false);
-            preview.Width = 86;
-            preview.Click += delegate { ShowCleanupPreview(); };
-            Button recommended = Ui.CreateButton("推荐项", false);
-            recommended.Width = 80;
-            recommended.Click += delegate { SelectRecommended(); };
+            _previewButton = Ui.CreateButton("查看范围", false);
+            _previewButton.Width = 82;
+            _previewButton.Enabled = false;
+            _previewButton.Click += delegate { ShowCleanupPreview(); };
+            _recommendedButton = Ui.CreateButton("勾选推荐项", false);
+            _recommendedButton.Width = 92;
+            _recommendedButton.Enabled = false;
+            _recommendedButton.Click += delegate { SelectRecommended(); };
+            _oldCacheButton = Ui.CreateButton("查找旧缓存", false);
+            _oldCacheButton.Width = 100;
+            _oldCacheButton.Click += delegate { ShowOldCaches(); };
 
             buttons.Controls.Add(_cleanButton);
-            buttons.Controls.Add(_scanButton);
-            buttons.Controls.Add(preview);
-            buttons.Controls.Add(recommended);
+            buttons.Controls.Add(_previewButton);
+            buttons.Controls.Add(_recommendedButton);
+            buttons.Controls.Add(_oldCacheButton);
 
             _progress = new ProgressBar();
             _progress.Dock = DockStyle.Fill;
@@ -2459,7 +2459,6 @@ namespace PcManagerLite
             summaryLayout.Controls.Add(totalPanel, 0, 0);
             summaryLayout.Controls.Add(_summary, 0, 1);
             summaryLayout.Controls.Add(buttons, 1, 0);
-            summaryLayout.SetRowSpan(buttons, 2);
             summaryLayout.Controls.Add(_progress, 1, 1);
             summary.Controls.Add(summaryLayout);
             root.Controls.Add(summary, 0, 1);
@@ -2554,7 +2553,7 @@ namespace PcManagerLite
                 catch { _summary.Text = "无法打开浏览器，请访问 WinDirStat 的 GitHub Releases。"; }
             };
             Label safety = Ui.Label(
-                "24 小时内新文件自动跳过；不会清理下载目录、桌面、文档、注册表或浏览器密码、书签和历史记录。",
+                "清理范围为白名单。系统日志、转储、回滚文件和回收站需手动确认。",
                 Palette.Small,
                 Palette.Muted,
                 ContentAlignment.MiddleLeft);
@@ -2568,11 +2567,13 @@ namespace PcManagerLite
 
         public void ApplyScanResult(CleanupScanResult result)
         {
-            if (result == null)
+            if (result == null || _busy)
             {
                 return;
             }
             _categories = new List<CleanupCategory>();
+            _scanIncomplete = result.Error != null;
+            _grid.Enabled = true;
             _grid.Rows.Clear();
             foreach (CleanupCategory category in result.Categories)
             {
@@ -2580,7 +2581,9 @@ namespace PcManagerLite
                 int index = _grid.Rows.Add();
                 DataGridViewRow row = _grid.Rows[index];
                 row.Tag = category;
-                row.Cells["Selected"].Value = category.DefaultSelected;
+                bool hasFiles = category.FileCount != 0 || category.SizeBytes != 0;
+                row.Cells["Selected"].Value = hasFiles && category.DefaultSelected && !_scanIncomplete;
+                row.Cells["Selected"].ReadOnly = !hasFiles || _scanIncomplete;
                 row.Cells["Title"].Value = category.Title;
                 row.Cells["Title"].ToolTipText = CleanupScope(category);
                 row.Cells["Size"].Value = Format.Bytes(category.SizeBytes);
@@ -2604,19 +2607,20 @@ namespace PcManagerLite
                 : "扫描未完成";
             _summary.Text = result.Error == null
                 ? String.Format(
-                    "共 {0} 个文件，扫描于 {1:HH:mm:ss}。勾选后点击清理即执行。",
+                    "共 {0} 个文件，扫描于 {1:HH:mm:ss}。",
                     result.TotalFiles,
                     result.CompletedAt)
                 : result.Error;
             _summary.ForeColor = result.Error == null ? Palette.Muted : Palette.Danger;
-            _cleanButton.Enabled = result.TotalBytes > 0;
+            _recommendedButton.Enabled = !_scanIncomplete;
             UpdateSelectionSummary();
         }
 
         private void UpdateSelectionSummary()
         {
-            if (_categories == null || _busy)
+            if (_categories == null || _busy || _scanIncomplete)
             {
+                _previewButton.Enabled = _cleanButton.Enabled = false;
                 return;
             }
             List<CleanupCategory> selected = GetSelectedCategories();
@@ -2626,11 +2630,12 @@ namespace PcManagerLite
                 bytes += category.SizeBytes;
             }
             _summary.Text = String.Format(
-                "已选 {0} 项，预计释放 {1}；绿色为建议清理，橙色需谨慎，红色不建议清理。",
+                "已选 {0} 项，预计释放 {1}。可先查看范围。",
                 selected.Count,
                 Format.Bytes(bytes));
             _summary.ForeColor = selected.Count > 0 ? Palette.Muted : Palette.Warning;
             _cleanButton.Enabled = selected.Count > 0;
+            _previewButton.Enabled = selected.Count > 0;
         }
 
         public void Scan()
@@ -2658,7 +2663,7 @@ namespace PcManagerLite
 
         private void CleanSelected()
         {
-            if (_busy)
+            if (_busy || _scanIncomplete)
             {
                 return;
             }
@@ -2671,19 +2676,21 @@ namespace PcManagerLite
             }
 
             long total = 0;
-            List<string> sensitive = new List<string>();
+            List<string> choices = new List<string>();
+            bool hasSensitive = false;
             foreach (CleanupCategory category in selected)
             {
                 total += category.SizeBytes;
-                if (category.Recommendation != "建议清理")
-                {
-                    sensitive.Add(category.Title + " · " + category.RecommendationNote);
-                }
+                bool sensitive = category.Recommendation != "建议清理";
+                hasSensitive |= sensitive;
+                choices.Add(category.Title + " · " + Format.Bytes(category.SizeBytes) +
+                    (sensitive ? "\n　" + category.RecommendationNote : String.Empty));
             }
-            if (sensitive.Count > 0 && MessageBox.Show(this,
-                String.Format("共选中 {0} 项，预计释放 {1}。以下项目需要额外确认：\n\n{2}",
-                    selected.Count, Format.Bytes(total), String.Join("\n", sensitive.ToArray())),
-                "确认清理范围", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
+            if (MessageBox.Show(this,
+                String.Format("即将清理选中的 {0} 项，预计释放 {1}。请核对范围。\n\n{2}",
+                    selected.Count, Format.Bytes(total), String.Join("\n", choices)),
+                "确认清理范围", MessageBoxButtons.OKCancel,
+                hasSensitive ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.OK)
             {
                 return;
@@ -2720,8 +2727,7 @@ namespace PcManagerLite
                     _categories = null;
                     _grid.Enabled = false;
                     _cleanButton.Enabled = false;
-                    _scanButton.Enabled = true;
-                    _progress.Visible = false;
+                    _previewButton.Enabled = _recommendedButton.Enabled = false;
                 });
             });
         }
@@ -2791,7 +2797,22 @@ namespace PcManagerLite
                 {
                     continue;
                 }
-                row.Cells["Selected"].Value = category.DefaultSelected;
+                if (!row.Cells["Selected"].ReadOnly)
+                {
+                    row.Cells["Selected"].Value = category.DefaultSelected;
+                }
+            }
+        }
+
+        private void ShowOldCaches()
+        {
+            using (OldCacheDialog dialog = new OldCacheDialog())
+            {
+                dialog.ShowDialog(this);
+                if (dialog.HasChanges && _categories != null)
+                {
+                    Scan();
+                }
             }
         }
 
@@ -2800,6 +2821,8 @@ namespace PcManagerLite
             _grid.Enabled = !busy;
             _scanButton.Enabled = !busy;
             _cleanButton.Enabled = !busy && _categories != null;
+            _previewButton.Enabled = _recommendedButton.Enabled = !busy && _categories != null && !_scanIncomplete;
+            _oldCacheButton.Enabled = !busy;
             _progress.Visible = busy;
             if (!String.IsNullOrWhiteSpace(text))
             {
@@ -2847,6 +2870,289 @@ namespace PcManagerLite
             catch
             {
             }
+        }
+    }
+
+    internal sealed class OldCacheDialog : Form
+    {
+        private readonly DataGridView _grid;
+        private readonly Label _status;
+        private readonly TextBox _path;
+        private readonly Button _scan;
+        private readonly Button _clean;
+        private readonly Button _close;
+        private string _scanSummary;
+        private bool _busy;
+        private bool _cleaning;
+        public bool HasChanges { get; private set; }
+
+        public OldCacheDialog()
+        {
+            Text = "查找旧缓存";
+            Font = Palette.Body;
+            BackColor = Palette.Canvas;
+            ForeColor = Palette.Ink;
+            ClientSize = new Size(850, 490);
+            MinimumSize = new Size(620, 390);
+            StartPosition = FormStartPosition.CenterParent;
+            ShowInTaskbar = false;
+            HandleCreated += delegate { NativeSystem.ApplyWindowTheme(Handle, Palette.IsDark); };
+            Load += delegate { Ui.FitToWorkingArea(this); };
+
+            TableLayoutPanel root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.Padding = new Padding(16, 12, 16, 10);
+            root.ColumnCount = 1;
+            root.RowCount = 5;
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 63F));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 52F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 40F));
+            Controls.Add(root);
+
+            Label explanation = Ui.Label(
+                "列出至少 " + CleanupScanner.OldCacheDays + " 天未更新的浏览器缓存和缩略图。请逐项勾选，清理浏览器缓存前先关闭对应浏览器。",
+                Palette.Body, Palette.Ink, ContentAlignment.MiddleLeft);
+            explanation.Dock = DockStyle.Fill;
+            root.Controls.Add(explanation, 0, 0);
+
+            _grid = new DataGridView { Dock = DockStyle.Fill, Margin = new Padding(0) };
+            Ui.StyleGrid(_grid);
+            _grid.Columns.Add(new DataGridViewCheckBoxColumn
+            {
+                Name = "Selected", HeaderText = "选择", MinimumWidth = 52, FillWeight = 10
+            });
+            _grid.Columns.Add(OldCacheColumn("File", "缓存文件", 35, 130));
+            _grid.Columns.Add(OldCacheColumn("Source", "来源", 25, 118));
+            _grid.Columns.Add(OldCacheColumn("Modified", "最后更新", 18, 108));
+            _grid.Columns.Add(OldCacheColumn("Size", "大小", 12, 86));
+            _grid.Columns["Size"].DefaultCellStyle.Alignment = DataGridViewContentAlignment.MiddleRight;
+            _grid.CurrentCellDirtyStateChanged += delegate
+            {
+                if (_grid.IsCurrentCellDirty)
+                {
+                    _grid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                }
+            };
+            root.Controls.Add(_grid, 0, 1);
+
+            _path = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Margin = new Padding(0, 8, 0, 0),
+                Multiline = true,
+                ReadOnly = true,
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                AccessibleName = "所选文件的完整路径"
+            };
+            root.Controls.Add(_path, 0, 2);
+            _status = Ui.Label("正在查找旧缓存…", Palette.Body, Palette.Muted, ContentAlignment.MiddleLeft);
+            _status.Dock = DockStyle.Fill;
+            root.Controls.Add(_status, 0, 3);
+
+            FlowLayoutPanel footer = new FlowLayoutPanel();
+            footer.FlowDirection = FlowDirection.RightToLeft;
+            footer.Dock = DockStyle.Fill;
+            _close = Ui.CreateButton("关闭", false);
+            _close.DialogResult = DialogResult.Cancel;
+            _close.Click += delegate { Close(); };
+            CancelButton = _close;
+            _clean = Ui.CreateButton("清理选中项", true);
+            _clean.Enabled = false;
+            _clean.Click += async delegate { await CleanAsync(); };
+            _scan = Ui.CreateButton("重新扫描", false);
+            _scan.Click += async delegate { await ScanAsync(null); };
+            footer.Controls.Add(_close);
+            footer.Controls.Add(_clean);
+            footer.Controls.Add(_scan);
+            root.Controls.Add(footer, 0, 4);
+            _grid.CellValueChanged += delegate { UpdateSelection(); };
+            _grid.CurrentCellChanged += delegate { ShowPath(); };
+
+            Shown += async delegate { await ScanAsync(null); };
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (_cleaning && e.CloseReason == CloseReason.UserClosing)
+                {
+                    e.Cancel = true;
+                }
+            };
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+        }
+
+        private static DataGridViewTextBoxColumn OldCacheColumn(string name, string title, int weight, int minimum)
+        {
+            return new DataGridViewTextBoxColumn
+            {
+                Name = name, HeaderText = title, FillWeight = weight, MinimumWidth = minimum, ReadOnly = true
+            };
+        }
+
+        private async Task ScanAsync(string resultMessage)
+        {
+            if (_busy)
+            {
+                return;
+            }
+            SetBusy(true);
+            _status.Text = "正在查找旧缓存…";
+            _grid.Rows.Clear();
+            _path.Text = String.Empty;
+            try
+            {
+                OldCacheScanResult result = await Task.Run(() => CleanupScanner.ScanOldCaches(null));
+                if (IsDisposed)
+                {
+                    return;
+                }
+                DisplayScanResult(result);
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Write("查找旧缓存失败: " + ex);
+                if (!IsDisposed)
+                {
+                    _grid.Rows.Clear();
+                }
+                _scanSummary = "扫描未完成，请重新扫描。";
+            }
+            finally
+            {
+                if (!IsDisposed)
+                {
+                    SetBusy(false);
+                    ShowPath();
+                    UpdateSelection();
+                    if (!String.IsNullOrEmpty(resultMessage))
+                    {
+                        _status.Text = resultMessage;
+                    }
+                }
+            }
+        }
+
+        private void DisplayScanResult(OldCacheScanResult result)
+        {
+            foreach (OldCacheFile file in result.Files)
+            {
+                int index = _grid.Rows.Add(false, Path.GetFileName(file.Path), file.Source,
+                    file.ModifiedUtc.ToLocalTime().ToString("yyyy-MM-dd"), Format.Bytes(file.SizeBytes));
+                DataGridViewRow row = _grid.Rows[index];
+                row.Tag = file;
+                row.Cells["File"].ToolTipText = file.Path;
+            }
+            _scanSummary = result.Files.Count == 0 ? "当前没有符合条件的旧缓存。" :
+                result.MatchedFiles > result.Files.Count
+                    ? "列出 " + result.Files.Count + " 个旧缓存文件，优先显示体积较大的文件。"
+                    : "找到 " + result.Files.Count + " 个旧缓存文件。";
+            if (result.AccessErrors > 0)
+            {
+                _scanSummary += "部分缓存无法读取。";
+            }
+        }
+
+        private async Task CleanAsync()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            List<OldCacheFile> selected = GetCheckedFiles();
+            if (selected.Count == 0 || MessageBox.Show(this,
+                "永久删除已勾选的 " + selected.Count + " 个缓存文件，预计释放 " +
+                Format.Bytes(SumBytes(selected)) + "。确认清理？",
+                "确认清理选中缓存", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.OK)
+            {
+                return;
+            }
+
+            _cleaning = true;
+            SetBusy(true);
+            _status.Text = "正在核对并清理已勾选的缓存…";
+            string message;
+            try
+            {
+                CleanupResult result = await Task.Run(() => CleanupScanner.CleanOldCaches(selected));
+                HasChanges |= result.DeletedFiles != 0;
+                int skipped = result.FailedItems + result.SkippedChanged + result.SkippedUnsafe + result.SkippedTooNew;
+                message = "已清理 " + result.DeletedFiles + " 个，释放 " + Format.Bytes(result.DeletedBytes) + "。";
+                if (skipped > 0)
+                {
+                    message += "跳过 " + skipped + " 个占用、已变更或受保护的文件。";
+                }
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Write("清理旧缓存失败: " + ex);
+                message = "清理未完成，已重新核对剩余文件。";
+            }
+            finally
+            {
+                _cleaning = false;
+                if (!IsDisposed)
+                {
+                    SetBusy(false);
+                }
+            }
+            if (!IsDisposed)
+            {
+                await ScanAsync(message);
+            }
+        }
+
+        private void ShowPath()
+        {
+            OldCacheFile item = _grid.CurrentRow == null ? null : _grid.CurrentRow.Tag as OldCacheFile;
+            _path.Text = item == null ? "点选一行查看文件的完整路径。" : item.Path;
+        }
+
+        private void UpdateSelection()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            List<OldCacheFile> selected = GetCheckedFiles();
+            _clean.Enabled = selected.Count > 0;
+            _status.Text = selected.Count == 0 ? _scanSummary : String.Format(
+                "已勾选 {0} 个，预计释放 {1}。", selected.Count, Format.Bytes(SumBytes(selected)));
+        }
+
+        private List<OldCacheFile> GetCheckedFiles()
+        {
+            List<OldCacheFile> result = new List<OldCacheFile>();
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                OldCacheFile file = row.Tag as OldCacheFile;
+                if (file != null && Object.Equals(row.Cells["Selected"].Value, true))
+                {
+                    result.Add(file);
+                }
+            }
+            return result;
+        }
+
+        private static long SumBytes(List<OldCacheFile> files)
+        {
+            long bytes = 0;
+            foreach (OldCacheFile file in files)
+            {
+                bytes += file.SizeBytes;
+            }
+            return bytes;
+        }
+
+        private void SetBusy(bool busy)
+        {
+            _busy = busy;
+            _grid.Enabled = _scan.Enabled = !busy;
+            _clean.Enabled = false;
+            _close.Enabled = !_cleaning;
         }
     }
 
@@ -3795,9 +4101,10 @@ namespace PcManagerLite
                 {
                     ping += String.Format(" · 平均 {0:0.#} ms", Report.InternetLatencyMs);
                 }
-                AddRecord(Report.Summary + "。\r\n" + String.Format(
-                    "Windows HTTPS：{0}    直连 HTTPS：{1}    本机 DNS：{2}\r\n公网 Ping（{3}）：{4}",
-                    StatusText(Report.WindowsHttps), StatusText(Report.DirectHttps), StatusText(Report.Dns),
+                AddRecord(Report.Summary + "。\r\n" + (Report.Evidence ?? String.Empty) +
+                    "\r\n建议操作　" + (Report.NextSteps ?? "重新检测网络。") + "\r\n" + String.Format(
+                    "Windows HTTPS　{0}\r\n直连 HTTPS　{1}\r\n本机 DNS　{2}\r\n公网 Ping（{3}）　{4}",
+                    HttpsLog(Report.WindowsProbe), HttpsLog(Report.DirectProbe), StatusText(Report.Dns),
                     NetworkDiagnostics.InternetPingTarget, ping));
                 return Report;
             }
@@ -3969,6 +4276,11 @@ namespace PcManagerLite
                 default: return "未检测";
             }
         }
+
+        private static string HttpsLog(HttpsProbeResult probe)
+        {
+            return String.IsNullOrWhiteSpace(probe.Detail) ? NetworkDiagnostics.DescribeHttps(probe) : probe.Detail;
+        }
     }
 
     internal sealed class NetworkPage : UserControl
@@ -3980,6 +4292,8 @@ namespace PcManagerLite
         private readonly Label _checkedAt;
         private readonly Label _proxyValue;
         private readonly Label _summary;
+        private readonly Label _evidence;
+        private readonly Label _nextSteps;
         private readonly Label _windowsValue;
         private readonly Label _directValue;
         private readonly Label _dnsValue;
@@ -3988,6 +4302,7 @@ namespace PcManagerLite
         private readonly Label _jitterValue;
         private readonly Label _gatewayLatencyValue;
         private readonly Button _testButton;
+        private readonly Button _nextActionButton;
         private readonly Button _quickRepairButton;
         private readonly Button _advancedRepairButton;
         private readonly Button _proxySettingsButton;
@@ -4005,12 +4320,12 @@ namespace PcManagerLite
             AutoScroll = true;
             TableLayoutPanel root = new TableLayoutPanel();
             root.Dock = DockStyle.Top;
-            root.MinimumSize = new Size(0, 552);
+            root.MinimumSize = new Size(0, 648);
             root.ColumnCount = 1;
             root.RowCount = 6;
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 130F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 226F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 91F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 84F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
@@ -4020,7 +4335,7 @@ namespace PcManagerLite
             root.Height = Math.Max(ClientSize.Height, root.MinimumSize.Height);
 
             root.Controls.Add(Ui.BuildPageHeader(
-                "网络修复", "查看 HTTPS、DNS 和 Ping 的检测结果，再选择对应修复。",
+                "网络修复", "检测后查看故障原因和下一步操作。",
                 "开始网络检测", async delegate { await _session.CheckAsync(); }, out _testButton), 0, 0);
 
             RoundedPanel overview = new RoundedPanel();
@@ -4031,25 +4346,55 @@ namespace PcManagerLite
             overviewGrid.Dock = DockStyle.Fill;
             overviewGrid.BackColor = Palette.Card;
             overviewGrid.ColumnCount = 2;
-            overviewGrid.RowCount = 4;
-            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55F));
-            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45F));
+            overviewGrid.RowCount = 6;
+            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 69F));
+            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 31F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 36F));
             overviewGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
             overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 23F));
             overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 11F));
             _summary = AddOverviewValue(overviewGrid, 0, 0, Palette.Metric15, ContentAlignment.MiddleLeft);
             _checkedAt = AddOverviewValue(overviewGrid, 1, 0, Palette.Small, ContentAlignment.MiddleRight);
-            _adapterValue = AddOverviewValue(overviewGrid, 0, 1, Palette.BodyBold, ContentAlignment.MiddleLeft);
-            _proxyValue = AddOverviewValue(overviewGrid, 1, 1, Palette.Small, ContentAlignment.MiddleRight);
-            _ipValue = AddOverviewValue(overviewGrid, 0, 2, Palette.Small, ContentAlignment.MiddleLeft);
-            _gatewayValue = AddOverviewValue(overviewGrid, 1, 2, Palette.Small, ContentAlignment.MiddleRight);
+            _evidence = AddOverviewValue(overviewGrid, 0, 1, Palette.Body, ContentAlignment.MiddleLeft);
+            _evidence.ForeColor = Palette.Ink;
+            overviewGrid.SetColumnSpan(_evidence, 2);
+            _nextSteps = AddOverviewValue(overviewGrid, 0, 2, Palette.BodyBold, ContentAlignment.MiddleLeft);
+            _nextSteps.ForeColor = Palette.Ink;
+            _nextSteps.AccessibleName = "建议操作";
+            _nextActionButton = Ui.CreateButton("打开网络设置", true);
+            _nextActionButton.AutoSize = true;
+            _nextActionButton.Height = 30;
+            _nextActionButton.Click += async delegate
+            {
+                NetworkReport report = _session.Report;
+                if (report != null)
+                {
+                    await RunHelpActionAsync(report.NextAction);
+                }
+            };
+            FlowLayoutPanel guideActions = new FlowLayoutPanel();
+            guideActions.Dock = DockStyle.Fill;
+            guideActions.FlowDirection = FlowDirection.RightToLeft;
+            guideActions.Padding = new Padding(0, 5, 0, 0);
+            Button openGuide = Ui.CreateButton("故障手册", false);
+            openGuide.Width = 100;
+            openGuide.Height = 30;
+            openGuide.Click += async delegate { await ShowHelpAsync(); };
+            guideActions.Controls.Add(_nextActionButton);
+            guideActions.Controls.Add(openGuide);
+            overviewGrid.Controls.Add(guideActions, 1, 2);
+            _adapterValue = AddOverviewValue(overviewGrid, 0, 3, Palette.Small, ContentAlignment.MiddleLeft);
+            _proxyValue = AddOverviewValue(overviewGrid, 1, 3, Palette.Small, ContentAlignment.MiddleRight);
+            _ipValue = AddOverviewValue(overviewGrid, 0, 4, Palette.Small, ContentAlignment.MiddleLeft);
+            _gatewayValue = AddOverviewValue(overviewGrid, 1, 4, Palette.Small, ContentAlignment.MiddleRight);
             _progress = new ProgressBar();
             _progress.Style = ProgressBarStyle.Marquee;
             _progress.MarqueeAnimationSpeed = 30;
             _progress.Dock = DockStyle.Fill;
             _progress.Margin = new Padding(0, 5, 0, 0);
-            overviewGrid.Controls.Add(_progress, 0, 3);
+            overviewGrid.Controls.Add(_progress, 0, 5);
             overviewGrid.SetColumnSpan(_progress, 2);
             overview.Controls.Add(overviewGrid);
             root.Controls.Add(overview, 0, 1);
@@ -4136,11 +4481,7 @@ namespace PcManagerLite
             _proxySettingsButton = Ui.CreateButton("Windows 代理设置", false);
             _proxySettingsButton.AutoSize = true;
             _proxySettingsButton.Margin = new Padding(0);
-            _proxySettingsButton.Click += delegate
-            {
-                try { Process.Start("ms-settings:network-proxy"); }
-                catch { _summary.Text = "请从 Windows 设置打开「网络和 Internet → 代理」。"; }
-            };
+            _proxySettingsButton.Click += delegate { OpenSettings("network-proxy", "网络和 Internet → 代理"); };
             _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
             _proxyRepairButton.AutoSize = true;
             _proxyRepairButton.Click += async delegate { await ChangeProxyAsync(); };
@@ -4150,8 +4491,8 @@ namespace PcManagerLite
             _advancedRepairButton = Ui.CreateButton("高级网络重置", false);
             _advancedRepairButton.Width = 116;
             _advancedRepairButton.Click += async delegate { await AdvancedRepairAsync(); };
-            _quickRepairButton = Ui.CreateButton("快速修复", false);
-            _quickRepairButton.Width = 96;
+            _quickRepairButton = Ui.CreateButton("刷新网络缓存", false);
+            _quickRepairButton.Width = 112;
             _quickRepairButton.Click += async delegate { await _session.RepairAsync(false); };
             actions.Controls.Add(_quickRepairButton);
             actions.Controls.Add(_advancedRepairButton);
@@ -4172,7 +4513,7 @@ namespace PcManagerLite
             _summary.ForeColor = busy ? Palette.AccentDark :
                 _session.Message != null ? (_session.ActionFailed ? Palette.Warning : Palette.Success) :
                 report == null ? Palette.Muted : !report.Available ? Palette.Danger :
-                !tested ? Palette.Ink : report.HttpsReachable ? Palette.Success : Palette.Warning;
+                !tested ? Palette.Ink : report.NeedsAttention ? Palette.Warning : Palette.Success;
             _checkedAt.Text = tested ? String.Format("上次检测 {0:HH:mm:ss} · {1:0.0} 秒",
                 report.CheckedAt, report.Duration.TotalSeconds) : String.Empty;
             _adapterValue.Text = report != null && report.Available
@@ -4181,10 +4522,25 @@ namespace PcManagerLite
             _gatewayValue.Text = "默认网关：" + (report == null ? "—" : report.Gateway);
             _proxyValue.Text = _session.PausedProxy != null ? "手动代理已暂停" :
                 report != null && report.StaleLocalProxy != null ? "本机代理端口无响应" : String.Empty;
+            _evidence.Text = busy ? "正在核对本机连接和检测结果。完成后会显示原因与建议。" :
+                report != null && _session.Message == null && report.Evidence != null ? report.Evidence :
+                "检测会区分系统代理、直连、域名解析和本机连接问题。";
+            _nextSteps.Text = busy ? String.Empty : _session.Message != null ?
+                "处理后可重新检测，具体结果保留在下方记录。" :
+                report != null && report.NextSteps != null ? "建议操作　" + report.NextSteps :
+                "有网络问题时，先点击右上角「开始网络检测」。";
+            _tips.SetToolTip(_evidence, _evidence.Text);
+            _tips.SetToolTip(_nextSteps, _nextSteps.Text);
+            NetworkAction action = report != null && !busy && _session.Message == null
+                ? report.NextAction : NetworkAction.None;
+            _nextActionButton.Visible = action != NetworkAction.None;
+            _nextActionButton.Text = ActionTitle(action);
 
             ShowProbe(_windowsValue, report == null ? NetworkProbeStatus.NotRun : report.WindowsHttps, tested);
             ShowProbe(_directValue, report == null ? NetworkProbeStatus.NotRun : report.DirectHttps, tested);
             ShowProbe(_dnsValue, report == null ? NetworkProbeStatus.NotRun : report.Dns, tested);
+            _tips.SetToolTip(_windowsValue, tested ? HttpsTooltip(report.WindowsProbe) : "按 Windows 的代理配置测试 HTTPS。");
+            _tips.SetToolTip(_directValue, tested ? HttpsTooltip(report.DirectProbe) : "单独测试 HTTPS 直连。");
             _tips.SetToolTip(_dnsValue, report != null && report.Available
                 ? "网卡配置的 DNS：" + report.DnsServers : String.Empty);
 
@@ -4203,8 +4559,9 @@ namespace PcManagerLite
             _testButton.Enabled = _quickRepairButton.Enabled = _advancedRepairButton.Enabled = !busy;
             _proxySettingsButton.Enabled = _proxyRepairButton.Enabled = !busy;
             _proxyRepairButton.Text = _session.PausedProxy != null ? "恢复原代理" : "暂停失效代理";
-            _proxyRepairButton.Visible = _session.PausedProxy != null ||
-                (report != null && report.StaleLocalProxy != null);
+            _proxyRepairButton.Visible = _session.PausedProxy != null;
+            _proxySettingsButton.Visible = action != NetworkAction.ProxySettings;
+            _quickRepairButton.Visible = action != NetworkAction.RefreshCache;
             _progress.Visible = busy;
             _copyButton.Enabled = _session.HasRecords;
             string log = _session.HasRecords ? _session.Log :
@@ -4218,6 +4575,90 @@ namespace PcManagerLite
                 _repairLog.SelectionStart = _repairLog.TextLength;
                 _repairLog.ScrollToCaret();
             }
+        }
+
+        private static string HttpsTooltip(HttpsProbeResult probe)
+        {
+            return String.IsNullOrEmpty(probe.Detail) ? NetworkDiagnostics.DescribeHttps(probe) : probe.Detail;
+        }
+
+        internal static string ActionTitle(NetworkAction action)
+        {
+            switch (action)
+            {
+                case NetworkAction.NetworkSettings: return "打开网络设置";
+                case NetworkAction.ProxySettings: return "打开代理设置";
+                case NetworkAction.PauseProxy: return "暂停失效代理";
+                case NetworkAction.DateTimeSettings: return "检查日期和时间";
+                case NetworkAction.RefreshCache: return "刷新网络缓存";
+                case NetworkAction.RunCheck: return "开始网络检测";
+                case NetworkAction.VpnSettings: return "打开 VPN 设置";
+                case NetworkAction.EthernetSettings: return "打开以太网设置";
+                case NetworkAction.AdvancedReset: return "高级网络重置";
+                default: return String.Empty;
+            }
+        }
+
+        private async Task ShowHelpAsync()
+        {
+            using (NetworkHelpDialog dialog = new NetworkHelpDialog(_session.Report))
+            {
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    await RunHelpActionAsync(dialog.SelectedAction);
+                }
+            }
+        }
+
+        private async Task RunHelpActionAsync(NetworkAction action)
+        {
+            if (_session.Busy)
+            {
+                return;
+            }
+            switch (action)
+            {
+                case NetworkAction.NetworkSettings:
+                    OpenSettings("network-status", "网络和 Internet");
+                    break;
+                case NetworkAction.ProxySettings:
+                    OpenSettings("network-proxy", "网络和 Internet → 代理");
+                    break;
+                case NetworkAction.DateTimeSettings:
+                    OpenSettings("dateandtime", "时间和语言 → 日期和时间");
+                    break;
+                case NetworkAction.PauseProxy:
+                    if (_session.Report != null && _session.Report.NextAction == NetworkAction.PauseProxy)
+                    {
+                        await ChangeProxyAsync();
+                    }
+                    else
+                    {
+                        await _session.CheckAsync();
+                    }
+                    break;
+                case NetworkAction.RefreshCache:
+                    await _session.RepairAsync(false);
+                    break;
+                case NetworkAction.RunCheck:
+                    await _session.CheckAsync();
+                    break;
+                case NetworkAction.VpnSettings:
+                    OpenSettings("network-vpn", "网络和 Internet → VPN");
+                    break;
+                case NetworkAction.EthernetSettings:
+                    OpenSettings("network-ethernet", "网络和 Internet → 以太网");
+                    break;
+                case NetworkAction.AdvancedReset:
+                    await AdvancedRepairAsync();
+                    break;
+            }
+        }
+
+        private void OpenSettings(string page, string fallback)
+        {
+            try { Process.Start("ms-settings:" + page); }
+            catch { _summary.Text = "请从 Windows 设置打开「" + fallback + "」。"; }
         }
 
         private async Task ChangeProxyAsync()
@@ -4297,6 +4738,187 @@ namespace PcManagerLite
             panel.Controls.Add(caption);
             parent.Controls.Add(panel, column, 0);
             return value;
+        }
+    }
+
+    internal sealed class NetworkHelpDialog : Form
+    {
+        private readonly NetworkReport _report;
+        private readonly TextBox _search;
+        private readonly ListBox _cases;
+        private readonly RichTextBox _detail;
+        private readonly Label _results;
+        private readonly Button _action;
+        private readonly LinkLabel _reference;
+
+        public NetworkAction SelectedAction { get; private set; }
+
+        public NetworkHelpDialog(NetworkReport report)
+        {
+            _report = report;
+            Text = "网络故障手册";
+            ClientSize = new Size(890, 555);
+            MinimumSize = new Size(650, 435);
+            Font = Palette.Body;
+            BackColor = Palette.Canvas;
+            ForeColor = Palette.Ink;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            HandleCreated += delegate { NativeSystem.ApplyWindowTheme(Handle, Palette.IsDark); };
+            Load += delegate { Ui.FitToWorkingArea(this); };
+
+            TableLayoutPanel root = new TableLayoutPanel();
+            root.Dock = DockStyle.Fill;
+            root.Padding = new Padding(16);
+            root.ColumnCount = 2;
+            root.RowCount = 5;
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 36F));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 64F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 32F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 35F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 26F));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 45F));
+            Controls.Add(root);
+
+            Label caption = Ui.Label("搜索症状或错误码", Palette.SectionTitle, Palette.Ink, ContentAlignment.MiddleLeft);
+            caption.Dock = DockStyle.Fill;
+            root.Controls.Add(caption, 0, 0);
+            Label offline = Ui.Label("断网时也能使用", Palette.Small, Palette.Muted, ContentAlignment.MiddleRight);
+            offline.Dock = DockStyle.Fill;
+            root.Controls.Add(offline, 1, 0);
+            _search = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Font = Palette.Body,
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                AccessibleName = "搜索症状或错误码"
+            };
+            root.Controls.Add(_search, 0, 1);
+            root.SetColumnSpan(_search, 2);
+            _results = Ui.Label(String.Empty, Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
+            _results.Dock = DockStyle.Fill;
+            root.Controls.Add(_results, 0, 2);
+            root.SetColumnSpan(_results, 2);
+
+            _cases = new ListBox
+            {
+                Dock = DockStyle.Fill,
+                IntegralHeight = false,
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                AccessibleName = "匹配的网络故障案例"
+            };
+            root.Controls.Add(_cases, 0, 3);
+            _detail = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                BackColor = Palette.Card,
+                ForeColor = Palette.Ink,
+                AccessibleName = "网络故障和处理步骤"
+            };
+            _detail.HandleCreated += delegate { NativeSystem.ApplyControlTheme(_detail.Handle, Palette.IsDark, false); };
+            RoundedPanel reading = new RoundedPanel();
+            reading.Dock = DockStyle.Fill;
+            reading.Padding = new Padding(14, 10, 14, 10);
+            reading.Margin = new Padding(8, 3, 3, 3);
+            reading.Controls.Add(_detail);
+            root.Controls.Add(reading, 1, 3);
+
+            _reference = new LinkLabel
+            {
+                Text = "在线参考资料",
+                Dock = DockStyle.Fill,
+                LinkColor = Palette.AccentDark,
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            _reference.LinkClicked += delegate { OpenReference(); };
+            root.Controls.Add(_reference, 0, 4);
+            FlowLayoutPanel footer = new FlowLayoutPanel();
+            footer.Dock = DockStyle.Fill;
+            footer.Padding = new Padding(0, 7, 0, 0);
+            footer.FlowDirection = FlowDirection.RightToLeft;
+            Button close = Ui.CreateButton("关闭", false);
+            close.DialogResult = DialogResult.Cancel;
+            CancelButton = close;
+            _action = Ui.CreateButton("开始网络检测", true);
+            _action.AutoSize = true;
+            _action.DialogResult = DialogResult.OK;
+            footer.Controls.Add(close);
+            footer.Controls.Add(_action);
+            root.Controls.Add(footer, 1, 4);
+
+            _search.TextChanged += delegate { Filter(NetworkIssue.General); };
+            _cases.SelectedIndexChanged += delegate { ShowCase(); };
+            Shown += delegate { _search.Focus(); };
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Filter(report == null ? NetworkIssue.General : report.HelpIssue);
+        }
+
+        private void Filter(NetworkIssue preferred)
+        {
+            List<NetworkHelpCase> matches = NetworkHelp.Search(_search.Text);
+            _cases.BeginUpdate();
+            int selected = matches.Count == 0 ? -1 : 0;
+            try
+            {
+                _cases.Items.Clear();
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    _cases.Items.Add(matches[i]);
+                    if (String.IsNullOrWhiteSpace(_search.Text) && matches[i].Issue == preferred)
+                    {
+                        selected = i;
+                    }
+                }
+                _cases.SelectedIndex = selected;
+            }
+            finally
+            {
+                _cases.EndUpdate();
+            }
+            _results.Text = matches.Count == 0 ? "没有匹配的案例" : matches.Count + " 个案例";
+            ShowCase();
+        }
+
+        private void ShowCase()
+        {
+            NetworkHelpCase item = _cases.SelectedItem as NetworkHelpCase;
+            SelectedAction = NetworkHelp.ResolveAction(item, _report);
+            _action.Text = NetworkPage.ActionTitle(SelectedAction);
+            _action.Visible = SelectedAction != NetworkAction.None;
+            _reference.Enabled = item != null;
+            _detail.Clear();
+            if (item == null)
+            {
+                _detail.Text = "试试输入 DNS、代理、Wi-Fi、网线、证书、407，或描述你看到的情况。";
+                return;
+            }
+            _detail.SelectionFont = Palette.SectionTitle;
+            _detail.AppendText(item.Title + "\r\n\r\n");
+            _detail.SelectionFont = Palette.Body;
+            _detail.AppendText(item.Symptom + "\r\n\r\n");
+            _detail.SelectionFont = Palette.BodyBold;
+            _detail.AppendText("可以这样做\r\n");
+            _detail.SelectionFont = Palette.Body;
+            for (int index = 0; index < item.Steps.Length; index++)
+            {
+                _detail.AppendText((index + 1) + ". " + item.Steps[index] + "\r\n\r\n");
+            }
+            _detail.SelectionStart = 0;
+            _detail.ScrollToCaret();
+        }
+
+        private void OpenReference()
+        {
+            NetworkHelpCase item = _cases.SelectedItem as NetworkHelpCase;
+            if (item == null) return;
+            try { Process.Start(item.Reference); }
+            catch { _reference.Text = "联网后访问参考资料"; }
         }
     }
 

@@ -16,6 +16,7 @@ using System.Management;
 using System.Security.Cryptography;
 using System.Web.Script.Serialization;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace PcManagerLite
 {
@@ -665,13 +666,48 @@ namespace PcManagerLite
         public int FailedItems;
         public int SkippedTooNew;
         public int SkippedUnsafe;
+        public int SkippedChanged;
         public bool RecycleBinEmptied;
         public string Error;
         public readonly StringBuilder AuditDetails = new StringBuilder();
     }
 
+    internal sealed class OldCacheFile
+    {
+        public readonly string CategoryId;
+        public readonly string Source;
+        public readonly string Root;
+        public readonly string Path;
+        public readonly DateTime CreatedUtc;
+        public readonly DateTime ModifiedUtc;
+        public readonly long SizeBytes;
+        public uint Volume;
+        public ulong FileId;
+
+        public OldCacheFile(CleanupCategory category, string root, FileInfo file)
+        {
+            CategoryId = category.Id;
+            Source = category.Title;
+            Root = root;
+            Path = file.FullName;
+            CreatedUtc = file.CreationTimeUtc;
+            ModifiedUtc = file.LastWriteTimeUtc;
+            SizeBytes = file.Length;
+        }
+    }
+
+    internal sealed class OldCacheScanResult
+    {
+        public readonly List<OldCacheFile> Files = new List<OldCacheFile>();
+        public long MatchedFiles;
+        public int AccessErrors;
+    }
+
     internal static class CleanupScanner
     {
+        public const int OldCacheDays = 30;
+        public const int OldCacheLimit = 200;
+
         public static CleanupScanResult ScanAll(Action<string> progress)
         {
             CleanupScanResult result = new CleanupScanResult();
@@ -705,7 +741,8 @@ namespace PcManagerLite
                                 category.Patterns,
                                 category.TopLevelPatterns,
                                 category.MinimumAgeHours,
-                                category);
+                                category,
+                                preserveOldCache: IsOldCacheSource(category));
                         }
                     }
                     result.TotalBytes += category.SizeBytes;
@@ -756,7 +793,8 @@ namespace PcManagerLite
                             category.Patterns,
                             category.TopLevelPatterns,
                             category.MinimumAgeHours,
-                            result);
+                            result,
+                            preserveOldCache: IsOldCacheSource(category));
                     }
                 }
                 FileLogger.Write(String.Format(
@@ -772,6 +810,131 @@ namespace PcManagerLite
                 FileLogger.Write("垃圾清理失败: " + ex);
             }
             return result;
+        }
+
+        public static OldCacheScanResult ScanOldCaches(Action<string> progress)
+        {
+            return ScanOldCaches(BuildCategories(), progress);
+        }
+
+        private static OldCacheScanResult ScanOldCaches(
+            List<CleanupCategory> categories, Action<string> progress)
+        {
+            OldCacheScanResult result = new OldCacheScanResult();
+            SortedSet<OldCacheFile> largest = new SortedSet<OldCacheFile>(Comparer<OldCacheFile>.Create(
+                delegate(OldCacheFile left, OldCacheFile right)
+                {
+                    int size = left.SizeBytes.CompareTo(right.SizeBytes);
+                    return size != 0 ? size : StringComparer.OrdinalIgnoreCase.Compare(left.Path, right.Path);
+                }));
+            foreach (CleanupCategory category in categories)
+            {
+                if (!IsOldCacheSource(category))
+                {
+                    continue;
+                }
+                if (progress != null)
+                {
+                    progress("正在查找 " + category.Title + "…");
+                }
+                foreach (string root in category.Roots)
+                {
+                    MeasureDirectory(root, category.Patterns, category.TopLevelPatterns, OldCacheDays * 24,
+                        category, delegate(FileInfo file)
+                        {
+                            if (file.Length == 0)
+                            {
+                                return;
+                            }
+                            result.MatchedFiles++;
+                            if (largest.Count == OldCacheLimit && file.Length < largest.Min.SizeBytes)
+                            {
+                                return;
+                            }
+                            OldCacheFile candidate = new OldCacheFile(category, root, file);
+                            if (!CaptureCacheIdentity(candidate))
+                            {
+                                result.AccessErrors++;
+                                return;
+                            }
+                            largest.Add(candidate);
+                            if (largest.Count > OldCacheLimit)
+                            {
+                                largest.Remove(largest.Min);
+                            }
+                        });
+                }
+                result.AccessErrors += category.AccessErrors;
+            }
+            result.Files.AddRange(largest);
+            result.Files.Reverse();
+            return result;
+        }
+
+        public static CleanupResult CleanOldCaches(List<OldCacheFile> files)
+        {
+            return CleanOldCaches(files, BuildCategories());
+        }
+
+        private static CleanupResult CleanOldCaches(List<OldCacheFile> files, List<CleanupCategory> categories)
+        {
+            CleanupResult result = new CleanupResult();
+            foreach (OldCacheFile file in files)
+            {
+                CleanupCategory category = categories.Find(c => c.Id == file.CategoryId && IsOldCacheSource(c));
+                if (category == null || !category.Roots.Exists(root => PathsEqual(root, file.Root)) ||
+                    !MatchesCacheFile(category, file))
+                {
+                    result.SkippedUnsafe++;
+                    continue;
+                }
+                if (category.BrowserRunning)
+                {
+                    result.FailedItems++;
+                    continue;
+                }
+                DeleteSingleFile(file.Path, file.Root.TrimEnd('\\') + "\\", OldCacheDays * 24, result, file);
+            }
+            FileLogger.WriteCleanupAuditBatch(result.AuditDetails.ToString());
+            return result;
+        }
+
+        private static bool IsOldCacheSource(CleanupCategory category)
+        {
+            return category.Id == "thumbnail-cache" || category.Id == "edge-cache" ||
+                category.Id == "chrome-cache" || category.Id == "firefox-cache";
+        }
+
+        private static bool MatchesCacheFile(CleanupCategory category, OldCacheFile file)
+        {
+            if (!IsSafeCleanupDirectory(file.Root))
+            {
+                return false;
+            }
+            if (!category.TopLevelPatterns)
+            {
+                return true;
+            }
+            try
+            {
+                if (!PathsEqual(Path.GetDirectoryName(file.Path), file.Root))
+                {
+                    return false;
+                }
+                foreach (string pattern in category.Patterns)
+                {
+                    foreach (string path in Directory.EnumerateFiles(file.Root, pattern))
+                    {
+                        if (PathsEqual(path, file.Path))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return false;
         }
 
         internal static bool RunSafeDeleteSelfTest(out string details)
@@ -1090,9 +1253,12 @@ namespace PcManagerLite
                         "会删除 pip/npm/NuGet/Yarn 下载缓存，下次安装依赖需要重新下载。";
                     break;
                 case "memory-dumps":
-                    category.Recommendation = "建议清理";
+                case "crash-reports":
+                case "system-logs":
+                    category.DefaultSelected = false;
+                    category.Recommendation = "谨慎清理";
                     category.RecommendationNote =
-                        "只有需要分析蓝屏原因时才保留这些转储文件。";
+                        "这些记录可用来排查蓝屏、崩溃或更新故障，确认近期不再需要排查时再清理。";
                     break;
                 default:
                     if (category.BrowserRunning)
@@ -1215,11 +1381,13 @@ namespace PcManagerLite
             string[] patterns,
             bool topLevelOnly,
             int minimumAgeHours,
-            CleanupCategory category)
+            CleanupCategory category,
+            Action<FileInfo> collect = null,
+            bool preserveOldCache = false)
         {
             try
             {
-                if (!Directory.Exists(root) || IsReparsePoint(root))
+                if (!IsSafeCleanupDirectory(root))
                 {
                     return;
                 }
@@ -1230,7 +1398,7 @@ namespace PcManagerLite
                     {
                         foreach (string file in Directory.GetFiles(root, pattern))
                         {
-                            MeasureFile(file, minimumAgeHours, category);
+                            MeasureFile(file, minimumAgeHours, category, collect, preserveOldCache);
                         }
                     }
                     return;
@@ -1250,7 +1418,7 @@ namespace PcManagerLite
                             {
                                 continue;
                             }
-                            MeasureFile(file, minimumAgeHours, category);
+                            MeasureFile(file, minimumAgeHours, category, collect, preserveOldCache);
                         }
                         foreach (string child in Directory.GetDirectories(directory))
                         {
@@ -1276,7 +1444,9 @@ namespace PcManagerLite
         private static void MeasureFile(
             string file,
             int minimumAgeHours,
-            CleanupCategory category)
+            CleanupCategory category,
+            Action<FileInfo> collect,
+            bool preserveOldCache)
         {
             try
             {
@@ -1289,12 +1459,17 @@ namespace PcManagerLite
                 DateTime effective = info.LastWriteTimeUtc > info.CreationTimeUtc
                     ? info.LastWriteTimeUtc
                     : info.CreationTimeUtc;
-                if (minimumAgeHours > 0 && effective > cutoff)
+                if ((minimumAgeHours > 0 && effective > cutoff) ||
+                    (preserveOldCache && effective <= DateTime.UtcNow.AddDays(-OldCacheDays)))
                 {
                     return;
                 }
                 category.SizeBytes += info.Length;
                 category.FileCount++;
+                if (collect != null)
+                {
+                    collect(info);
+                }
             }
             catch
             {
@@ -1307,9 +1482,10 @@ namespace PcManagerLite
             string[] patterns,
             bool topLevelOnly,
             int minimumAgeHours,
-            CleanupResult result)
+            CleanupResult result,
+            bool preserveOldCache = false)
         {
-            if (String.IsNullOrWhiteSpace(root) || !Directory.Exists(root) || IsReparsePoint(root))
+            if (!IsSafeCleanupDirectory(root))
             {
                 return;
             }
@@ -1323,7 +1499,8 @@ namespace PcManagerLite
                     {
                         foreach (string file in Directory.GetFiles(root, pattern))
                         {
-                            DeleteSingleFile(file, normalizedRoot, minimumAgeHours, result);
+                            DeleteSingleFile(file, normalizedRoot, minimumAgeHours, result,
+                                preserveOldCache: preserveOldCache);
                         }
                     }
                     catch
@@ -1345,7 +1522,8 @@ namespace PcManagerLite
                 {
                     foreach (string file in Directory.GetFiles(directory))
                     {
-                        DeleteSingleFile(file, normalizedRoot, minimumAgeHours, result);
+                        DeleteSingleFile(file, normalizedRoot, minimumAgeHours, result,
+                            preserveOldCache: preserveOldCache);
                     }
                     foreach (string child in Directory.GetDirectories(directory))
                     {
@@ -1370,7 +1548,7 @@ namespace PcManagerLite
             {
                 try
                 {
-                    if (!PathsEqual(directory, root))
+                    if (!PathsEqual(directory, root) && IsSafeCleanupDirectory(directory))
                     {
                         Directory.Delete(directory, false);
                     }
@@ -1385,39 +1563,70 @@ namespace PcManagerLite
             string file,
             string normalizedRoot,
             int minimumAgeHours,
-            CleanupResult result)
+            CleanupResult result,
+            OldCacheFile expected = null,
+            bool preserveOldCache = false)
         {
             try
             {
-                // 调用方传入的均为基于扫描根目录的绝对路径；直接做前缀校验，不再逐文件 GetFullPath。
-                string full = file;
+                string full = Path.GetFullPath(file);
                 if (!full.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
-                {
-                    result.FailedItems++;
-                    return;
-                }
-                FileInfo info = new FileInfo(full);
-                if (!info.Exists)
-                {
-                    return;
-                }
-                if (IsUnsafeFile(info.Attributes))
                 {
                     result.SkippedUnsafe++;
                     return;
                 }
                 DateTime cutoff = DateTime.UtcNow.AddHours(-minimumAgeHours);
-                DateTime effective = info.LastWriteTimeUtc > info.CreationTimeUtc
-                    ? info.LastWriteTimeUtc
-                    : info.CreationTimeUtc;
-                if (minimumAgeHours > 0 && effective > cutoff)
+                long size;
+                // 检查与删除使用同一个句柄，目录重定向或文件改名不会把删除移到别处。
+                using (SafeFileHandle handle = OpenCacheHandle(full, true))
                 {
-                    result.SkippedTooNew++;
-                    return;
+                    if (handle.IsInvalid)
+                    {
+                        int error = Marshal.GetLastWin32Error();
+                        if (error == 2 || error == 3)
+                        {
+                            if (expected != null)
+                            {
+                                result.SkippedChanged++;
+                            }
+                        }
+                        else
+                        {
+                            result.FailedItems++;
+                        }
+                        return;
+                    }
+                    CleanupFileInformation info;
+                    if (!ReadCleanupFileInfo(handle, full, out info))
+                    {
+                        result.SkippedUnsafe++;
+                        return;
+                    }
+                    long created = FileTimeValue(info.Created);
+                    long modified = FileTimeValue(info.Modified);
+                    size = info.Size;
+                    if (expected != null && (expected.Volume != info.Volume || expected.FileId != info.FileId ||
+                        !MatchesScannedMetadata(expected, info)))
+                    {
+                        result.SkippedChanged++;
+                        return;
+                    }
+                    if (minimumAgeHours > 0 && Math.Max(created, modified) > cutoff.ToFileTimeUtc())
+                    {
+                        result.SkippedTooNew++;
+                        return;
+                    }
+                    if (preserveOldCache && Math.Max(created, modified) <= DateTime.UtcNow.AddDays(-OldCacheDays).ToFileTimeUtc())
+                    {
+                        return;
+                    }
+                    byte delete = 1;
+                    if (!SetFileInformationByHandle(handle, 4, ref delete, 1))
+                    {
+                        result.FailedItems++;
+                        return;
+                    }
                 }
-                long size = info.Length;
-                info.Attributes = FileAttributes.Normal;
-                File.Delete(full);
                 result.AuditDetails.AppendLine(
                     "DEL  " + size.ToString().PadLeft(12) + "  " + full);
                 result.DeletedFiles++;
@@ -1427,6 +1636,102 @@ namespace PcManagerLite
             {
                 result.FailedItems++;
             }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct CleanupFileInformation
+        {
+            public FileAttributes Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Accessed;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Modified;
+            public uint Volume;
+            public uint SizeHigh;
+            public uint SizeLow;
+            public uint LinkCount;
+            public uint FileIdHigh;
+            public uint FileIdLow;
+
+            public long Size { get { return ((long)SizeHigh << 32) | SizeLow; } }
+            public ulong FileId { get { return ((ulong)FileIdHigh << 32) | FileIdLow; } }
+        }
+
+        private static SafeFileHandle OpenCacheHandle(string path, bool remove)
+        {
+            const uint readAttributes = 0x80;
+            const uint deleteAccess = 0x00010000;
+            const uint openExisting = 3;
+            const uint openReparsePoint = 0x00200000;
+            return OpenCleanupFile(path, readAttributes | (remove ? deleteAccess : 0),
+                (uint)(remove ? FileShare.None : FileShare.ReadWrite | FileShare.Delete),
+                IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero);
+        }
+
+        private static bool ReadCleanupFileInfo(SafeFileHandle handle, string full, out CleanupFileInformation info)
+        {
+            info = new CleanupFileInformation();
+            StringBuilder resolved = new StringBuilder(512);
+            uint length = GetFinalPathNameByHandle(handle, resolved, (uint)resolved.Capacity, 0);
+            return length > 0 && length < resolved.Capacity &&
+                String.Equals(resolved.ToString(), @"\\?\" + full, StringComparison.OrdinalIgnoreCase) &&
+                GetFileInformationByHandle(handle, out info) && !IsUnsafeFile(info.Attributes) &&
+                (info.Attributes & FileAttributes.Directory) == 0 && info.LinkCount == 1;
+        }
+
+        private static bool CaptureCacheIdentity(OldCacheFile file)
+        {
+            using (SafeFileHandle handle = OpenCacheHandle(file.Path, false))
+            {
+                CleanupFileInformation info;
+                if (handle.IsInvalid || !ReadCleanupFileInfo(handle, file.Path, out info) ||
+                    info.FileId == 0 || !MatchesScannedMetadata(file, info))
+                {
+                    return false;
+                }
+                file.Volume = info.Volume;
+                file.FileId = info.FileId;
+                return true;
+            }
+        }
+
+        private static bool MatchesScannedMetadata(OldCacheFile file, CleanupFileInformation info)
+        {
+            return file.SizeBytes == info.Size && file.CreatedUtc.ToFileTimeUtc() == FileTimeValue(info.Created) &&
+                file.ModifiedUtc.ToFileTimeUtc() == FileTimeValue(info.Modified);
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle OpenCleanupFile(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(SafeFileHandle file, StringBuilder path, uint size, uint flags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle file, out CleanupFileInformation info);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref byte value, uint size);
+
+        private static long FileTimeValue(System.Runtime.InteropServices.ComTypes.FILETIME time)
+        {
+            return ((long)time.dwHighDateTime << 32) | (uint)time.dwLowDateTime;
+        }
+
+        private static bool IsSafeCleanupDirectory(string directory)
+        {
+            if (String.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+            {
+                return false;
+            }
+            for (string path = directory; !String.IsNullOrEmpty(path); path = Path.GetDirectoryName(path))
+            {
+                if (IsReparsePoint(path))
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static bool IsReparsePoint(string path)
@@ -1446,7 +1751,7 @@ namespace PcManagerLite
             int raw = (int)attributes;
             const int recallOnDataAccess = 0x00400000;
             const int recallOnOpen = 0x00040000;
-            return (attributes & FileAttributes.ReparsePoint) != 0 ||
+            return (attributes & (FileAttributes.ReparsePoint | FileAttributes.System | FileAttributes.ReadOnly)) != 0 ||
                 (attributes & FileAttributes.Offline) != 0 ||
                 (raw & recallOnDataAccess) != 0 ||
                 (raw & recallOnOpen) != 0;
@@ -1476,9 +1781,35 @@ namespace PcManagerLite
         TimedOut
     }
 
+    internal enum NetworkAction
+    {
+        None,
+        NetworkSettings,
+        ProxySettings,
+        PauseProxy,
+        DateTimeSettings,
+        RefreshCache,
+        RunCheck,
+        VpnSettings,
+        EthernetSettings,
+        AdvancedReset
+    }
+
+    internal sealed class HttpsProbeResult
+    {
+        public NetworkProbeStatus Status;
+        public WebExceptionStatus? Error;
+        public int HttpStatus;
+        public string Detail;
+        public Uri ConfirmedLocalProxy;
+    }
+
     internal sealed class NetworkReport
     {
         public bool Available;
+        public bool LinkConnected;
+        public bool OnlyLocalAddress;
+        public bool AdapterReadFailed;
         public bool Tested;
         public string AdapterId;
         public string AdapterName = "未检测到";
@@ -1494,21 +1825,30 @@ namespace PcManagerLite
         public int GatewayPingAttempts;
         public int InternetPingReplies;
         public int InternetPingAttempts;
-        public NetworkProbeStatus WindowsHttps;
-        public NetworkProbeStatus DirectHttps;
+        public HttpsProbeResult WindowsProbe = new HttpsProbeResult();
+        public HttpsProbeResult DirectProbe = new HttpsProbeResult();
         public NetworkProbeStatus Dns;
         public Uri StaleLocalProxy;
         public string Summary = "尚未检测";
+        public string Evidence;
+        public string NextSteps;
+        public NetworkAction NextAction;
+        public NetworkIssue HelpIssue;
         public DateTime CheckedAt;
         public TimeSpan Duration;
 
+        public NetworkProbeStatus WindowsHttps { get { return WindowsProbe.Status; } }
+        public NetworkProbeStatus DirectHttps { get { return DirectProbe.Status; } }
         public bool HttpsReachable { get { return WindowsHttps == NetworkProbeStatus.Passed; } }
         public bool DirectHttpsReachable { get { return DirectHttps == NetworkProbeStatus.Passed; } }
         public bool DnsResolved { get { return Dns == NetworkProbeStatus.Passed; } }
+        public bool NeedsAttention { get { return Tested && (!HttpsReachable || NextAction != NetworkAction.None); } }
 
         public bool MatchesAdapter(NetworkReport other)
         {
             return other != null && Available == other.Available &&
+                LinkConnected == other.LinkConnected && OnlyLocalAddress == other.OnlyLocalAddress &&
+                AdapterReadFailed == other.AdapterReadFailed &&
                 AdapterId == other.AdapterId && LocalAddress == other.LocalAddress &&
                 Gateway == other.Gateway && DnsServers == other.DnsServers;
         }
@@ -1534,7 +1874,8 @@ namespace PcManagerLite
         };
         private static readonly SemaphoreSlim WindowsHttpsSlot = new SemaphoreSlim(1, 1);
         private static readonly SemaphoreSlim DirectHttpsSlot = new SemaphoreSlim(1, 1);
-        private static readonly Task<bool>[] PendingDns = new Task<bool>[HttpsTargets.Length];
+        private static readonly Task<NetworkProbeStatus>[] PendingDns = new Task<NetworkProbeStatus>[HttpsTargets.Length];
+        private static readonly NetworkReport[] PendingDnsAdapters = new NetworkReport[HttpsTargets.Length];
 
         [DllImport("iphlpapi.dll")]
         private static extern uint GetBestInterface(uint destination, out uint interfaceIndex);
@@ -1550,6 +1891,7 @@ namespace PcManagerLite
                     out routeIndex) == 0;
                 int bestPriority = 0;
                 long bestSpeed = -1;
+                bool readAdapterProperties = false;
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     if (ni.OperationalStatus != OperationalStatus.Up ||
@@ -1557,11 +1899,13 @@ namespace PcManagerLite
                     {
                         continue;
                     }
+                    report.LinkConnected = true;
 
                     IPInterfaceProperties properties;
                     try
                     {
                         properties = ni.GetIPProperties();
+                        readAdapterProperties = true;
                     }
                     catch (NetworkInformationException)
                     {
@@ -1580,7 +1924,8 @@ namespace PcManagerLite
                         {
                             continue;
                         }
-                        if (address.AddressFamily == AddressFamily.InterNetwork && ipv4 == null)
+                        if (address.AddressFamily == AddressFamily.InterNetwork &&
+                            (ipv4 == null || (IsLocalOnly(ipv4) && !IsLocalOnly(address))))
                         {
                             ipv4 = address;
                         }
@@ -1638,6 +1983,8 @@ namespace PcManagerLite
                         dns.Add(address.ToString());
                     }
                     report.Available = true;
+                    report.OnlyLocalAddress = (ipv4 == null || IsLocalOnly(ipv4)) &&
+                        (ipv6 == null || IsLocalOnly(ipv6));
                     report.AdapterId = ni.Id;
                     report.AdapterName = ni.Name;
                     if (local.AddressFamily == AddressFamily.InterNetwork &&
@@ -1652,14 +1999,27 @@ namespace PcManagerLite
                     bestPriority = priority;
                     bestSpeed = speed;
                 }
-                report.Summary = report.Available ? "网卡已连接，可开始检测" : "没有可用的网络连接";
+                report.AdapterReadFailed = report.LinkConnected && !readAdapterProperties;
+                report.Summary = report.AdapterReadFailed ? "读取网络信息失败" :
+                    report.Available ? "网卡已连接，可开始检测" : "没有可用的网络连接";
             }
             catch (Exception ex)
             {
+                report.AdapterReadFailed = true;
                 report.Summary = "读取网络信息失败";
                 FileLogger.Write("读取网络信息失败: " + ex);
             }
             return report;
+        }
+
+        private static bool IsLocalOnly(IPAddress address)
+        {
+            if (address.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                return address.IsIPv6LinkLocal;
+            }
+            byte[] bytes = address.GetAddressBytes();
+            return bytes[0] == 169 && bytes[1] == 254;
         }
 
         public static NetworkReport Test(Action<string> progress)
@@ -1675,15 +2035,15 @@ namespace PcManagerLite
                     progress("正在检查 HTTPS、DNS 和 Ping…");
                 }
 
-                Task<NetworkProbeStatus> windows = StartHttpsProbe(true);
-                Task<NetworkProbeStatus> direct = StartHttpsProbe(false);
-                Task<NetworkProbeStatus> dns = ProbeDnsAsync();
+                Task<HttpsProbeResult> windows = StartHttpsProbe(true);
+                Task<HttpsProbeResult> direct = StartHttpsProbe(false);
+                Task<NetworkProbeStatus> dns = ProbeDnsAsync(report);
                 Task<PingSample> gateway = Task.Run(() => PingAddress(report.Gateway, 4, 800));
                 Task<PingSample> internet = Task.Run(() => PingAddress(InternetPingTarget, 5, 900));
                 Task.WaitAll(new Task[] { windows, direct, dns, gateway, internet }, ProbeBudgetMs);
 
-                report.WindowsHttps = CompletedResult(windows, NetworkProbeStatus.TimedOut);
-                report.DirectHttps = CompletedResult(direct, NetworkProbeStatus.TimedOut);
+                report.WindowsProbe = CompletedResult(windows, HttpsTimeout());
+                report.DirectProbe = CompletedResult(direct, HttpsTimeout());
                 report.Dns = CompletedResult(dns, NetworkProbeStatus.TimedOut);
                 PingSample gatewaySample = CompletedResult(gateway, null);
                 if (gatewaySample != null)
@@ -1702,13 +2062,14 @@ namespace PcManagerLite
                     report.InternetPingAttempts = internetSample.AttemptCount;
                 }
 
-                if (report.WindowsHttps == NetworkProbeStatus.Failed && report.DirectHttpsReachable)
+                if (report.WindowsProbe.ConfirmedLocalProxy != null && report.DirectHttpsReachable)
                 {
                     try
                     {
                         int flags;
                         Uri manualProxy = ReadManualLocalProxy();
-                        if (manualProxy != null && ProxyFlags(false, 0, out flags) &&
+                        if (report.WindowsProbe.ConfirmedLocalProxy.Equals(manualProxy) &&
+                            ProxyFlags(false, 0, out flags) &&
                             (flags & ManualProxyFlag) != 0 && (flags & AutoConfigFlag) == 0 &&
                             IsProxyPortClosed(manualProxy))
                         {
@@ -1721,40 +2082,168 @@ namespace PcManagerLite
                     }
                 }
 
-                report.Summary = GetSummary(report);
                 NetworkReport current = ReadAdapter();
                 if (!report.MatchesAdapter(current))
                 {
                     current.Summary = "网络连接已变化，请重新检测";
+                    current.Evidence = "检测期间网卡、地址或 DNS 配置发生了变化。";
+                    current.NextSteps = "等新连接稳定后，再点击「开始网络检测」。";
                     return current;
                 }
                 report.LinkSpeed = current.LinkSpeed;
             }
+            Explain(report);
             report.CheckedAt = DateTime.Now;
             report.Duration = timer.Elapsed;
             return report;
         }
 
-        private static string GetSummary(NetworkReport report)
+        internal static void Explain(NetworkReport report)
         {
+            if (!report.Available)
+            {
+                if (report.AdapterReadFailed)
+                {
+                    Guide(report, "未能读取网卡状态", "Windows 没有返回完整的网卡信息。",
+                        "打开 Windows 网络设置确认连接状态，然后重新检测。", NetworkAction.NetworkSettings);
+                }
+                else if (report.LinkConnected)
+                {
+                    Guide(report, "网卡已连接，未获得 IP 地址", "本机尚未取得可用于检测的地址。",
+                        "重连 Wi-Fi 或网线，确认路由器已开启 DHCP 自动分配地址，再重新检测。",
+                        NetworkAction.NetworkSettings, NetworkIssue.IpAddress);
+                }
+                else
+                {
+                    Guide(report, "电脑尚未连上网络", "没有检测到已连接的网卡。",
+                        "连接 Wi-Fi 或插好网线，检查飞行模式，再重新检测。",
+                        NetworkAction.NetworkSettings, NetworkIssue.Wifi);
+                }
+                return;
+            }
+            if (report.StaleLocalProxy != null)
+            {
+                Guide(report, "本机代理已断开，直连可用",
+                    "Windows 正在尝试使用本机代理 " + report.StaleLocalProxy.Authority + "，该端口已关闭。直连测试通过。",
+                    "还要用代理就重新打开代理软件。想直接联网，点击「暂停失效代理」后自动复测。",
+                    NetworkAction.PauseProxy, NetworkIssue.LocalProxy);
+                return;
+            }
+            if (report.WindowsProbe.HttpStatus == 407 || report.WindowsProbe.Error == WebExceptionStatus.ProxyNameResolutionFailure)
+            {
+                bool login = report.WindowsProbe.HttpStatus == 407;
+                Guide(report, login ? "代理要求登录" : "无法解析代理地址",
+                    (login ? "Windows 路径收到代理认证请求（HTTP 407）。" : "Windows 无法解析代理服务器的名称。") +
+                    (report.DirectHttpsReachable ? "直连测试通过。" : String.Empty),
+                    login ? "在代理软件里重新登录。单位代理请向管理员确认账号或认证方式。" :
+                        "打开代理设置，核对服务器地址和自动配置脚本，确认需要的 VPN 已连接。",
+                    NetworkAction.ProxySettings, login ? NetworkIssue.ProxyAuthentication : NetworkIssue.ProxySettings);
+                return;
+            }
+            if (report.HttpsReachable && report.DirectHttpsReachable && report.DnsResolved)
+            {
+                string evidence = "Windows 路径、直连和本机 DNS 都已通过。";
+                if (report.InternetPingAttempts > 0 && report.InternetPingReplies == 0)
+                {
+                    evidence += "公网 Ping 无回复，目标或网络可能屏蔽了 Ping。";
+                }
+                Guide(report, "网络连接正常", evidence,
+                    "如果只有某个软件或网站打不开，可检查该软件内的代理设置，或试试其他网站。",
+                    NetworkAction.None, NetworkIssue.AppOnly);
+                return;
+            }
+            if (report.DirectHttpsReachable && !report.HttpsReachable)
+            {
+                Guide(report, "直连可用，Windows 路径异常",
+                    "直连通过。Windows 路径" + DescribeHttps(report.WindowsProbe) + "。",
+                    "打开代理设置，核对手动代理和自动配置。需要代理时先确认代理软件或 VPN 已连接。",
+                    NetworkAction.ProxySettings, NetworkIssue.ProxySettings);
+                return;
+            }
+            if (!report.HttpsReachable && report.OnlyLocalAddress)
+            {
+                Guide(report, "只获得了本地链路地址",
+                    "网卡已连接，但本机仅有 " + report.LocalAddress + " 一类的本地地址。",
+                    "重连 Wi-Fi 或网线，检查路由器 DHCP 是否开启。其他设备也无法联网时检查路由器。",
+                    NetworkAction.NetworkSettings, NetworkIssue.IpAddress);
+                return;
+            }
+            if (!report.HttpsReachable && report.Gateway == "-" && report.InternetPingReplies == 0)
+            {
+                Guide(report, "未读到默认网关",
+                    "HTTPS 未通过，所选网卡也没有默认网关。部分 VPN 会通过专用路由联网。",
+                    "重连 Wi-Fi 或网线，检查 IP 是否设为自动获取。使用 VPN 时先核对 VPN 的连接状态。",
+                    NetworkAction.NetworkSettings, NetworkIssue.Gateway);
+                return;
+            }
+            if (!report.HttpsReachable && (IsTlsError(report.DirectProbe) || IsTlsError(report.WindowsProbe)))
+            {
+                Guide(report, "HTTPS 证书或安全连接异常",
+                    "至少一条路径未能完成 HTTPS 安全握手。各路径的结果见检测记录。",
+                    "先核对 Windows 日期、时间和时区。若时间正确，检查网络登录状态或联系代理管理员。",
+                    NetworkAction.DateTimeSettings, NetworkIssue.Certificate);
+                return;
+            }
+            if (!report.HttpsReachable && (report.DirectProbe.HttpStatus >= 400 || report.WindowsProbe.HttpStatus >= 400))
+            {
+                Guide(report, "测试站返回 HTTP 错误",
+                    "至少一条路径收到了 HTTP 错误响应，记录里有状态码和测试站。",
+                    "先在浏览器打开另一个常用网站。若连的是公共 Wi-Fi，请完成网页登录；仅单站异常时可等站点恢复。",
+                    NetworkAction.None, NetworkIssue.Http);
+                return;
+            }
+            if (!report.DnsResolved)
+            {
+                string explanation = report.Dns == NetworkProbeStatus.TimedOut
+                    ? "本机 DNS 在检测时限内未返回结果。" : "本机未能解析测试域名。";
+                if (!report.HttpsReachable && report.InternetPingReplies == 0 && report.GatewayPingReplies == 0)
+                {
+                    Guide(report, "多项连接检测未通过", explanation +
+                        "HTTPS、网关和公网 Ping 也均无成功结果，暂时无法把问题定位到 DNS。",
+                        "先重连 Wi-Fi 或网线，再用另一台设备测试同一网络。设备都失败时检查路由器和宽带。",
+                        NetworkAction.NetworkSettings);
+                    return;
+                }
+                Guide(report, report.HttpsReachable ? "HTTPS 可用，本机 DNS 异常" : "本机 DNS 解析异常",
+                    explanation + (report.HttpsReachable ? " Windows 路径仍能访问测试站。" :
+                        report.InternetPingReplies > 0 ? " 公网 IP 有回复。" : " HTTPS 也未通过。"),
+                    "先刷新网络缓存并复测。仍失败时，检查路由器或 VPN 的 DNS 设置，单位网络请联系管理员。",
+                    NetworkAction.RefreshCache, NetworkIssue.Dns);
+                return;
+            }
             if (report.HttpsReachable)
             {
-                return report.DirectHttpsReachable ? "HTTPS 连接正常" : "Windows 路径可用";
+                Guide(report, "Windows 路径可用，直连异常",
+                    "Windows 路径通过。直连" + DescribeHttps(report.DirectProbe) + "。",
+                    "当前可继续使用 Windows 路径。若必须直连，请检查网络或 VPN 设置再复测。",
+                    NetworkAction.None, NetworkIssue.Vpn);
+                return;
             }
-            if (report.DirectHttpsReachable)
-            {
-                return report.StaleLocalProxy != null
-                    ? "直连可用，本机代理未启动"
-                    : "直连可用，请检查 Windows 代理";
-            }
-            if (report.Dns == NetworkProbeStatus.Failed)
-            {
-                return "HTTPS 未通过，本机 DNS 解析失败";
-            }
-            return report.WindowsHttps == NetworkProbeStatus.TimedOut ||
-                report.DirectHttps == NetworkProbeStatus.TimedOut
-                ? "HTTPS 检测超时，请重试"
-                : "HTTPS 未通过，请检查网络连接";
+            Guide(report,
+                report.WindowsHttps == NetworkProbeStatus.TimedOut && report.DirectHttps == NetworkProbeStatus.TimedOut
+                    ? "两条 HTTPS 路径均超时" : "HTTPS 连接未通过",
+                (report.GatewayPingReplies > 0 ? "本机可以联系网关。" : "网关 Ping 没有回复。") +
+                (report.InternetPingReplies > 0 ? "公网 IP 有回复。" : "公网 Ping 无回复。") +
+                "域名已解析。Windows 路径" + DescribeHttps(report.WindowsProbe) +
+                "，直连" + DescribeHttps(report.DirectProbe) + "。",
+                "用另一台设备连同一个网络试试。都上不了网就检查路由器和宽带，只这台有问题就检查代理、VPN 或网络登录。",
+                NetworkAction.NetworkSettings);
+        }
+
+        private static void Guide(NetworkReport report, string summary, string evidence, string steps,
+            NetworkAction action, NetworkIssue issue = NetworkIssue.General)
+        {
+            report.Summary = summary;
+            report.Evidence = evidence;
+            report.NextSteps = steps;
+            report.NextAction = action;
+            report.HelpIssue = issue;
+        }
+
+        private static bool IsTlsError(HttpsProbeResult probe)
+        {
+            return probe.Error == WebExceptionStatus.TrustFailure ||
+                probe.Error == WebExceptionStatus.SecureChannelFailure;
         }
 
         private static T CompletedResult<T>(Task<T> task, T fallback)
@@ -1762,13 +2251,18 @@ namespace PcManagerLite
             return task.Status == TaskStatus.RanToCompletion ? task.Result : fallback;
         }
 
-        private static Task<NetworkProbeStatus> StartHttpsProbe(bool useWindowsProxy)
+        private static HttpsProbeResult HttpsTimeout()
+        {
+            return new HttpsProbeResult { Status = NetworkProbeStatus.TimedOut };
+        }
+
+        private static Task<HttpsProbeResult> StartHttpsProbe(bool useWindowsProxy)
         {
             // 系统代理发现和 DNS 可能超过请求时限，每条路径保留一个后台请求。
             SemaphoreSlim slot = useWindowsProxy ? WindowsHttpsSlot : DirectHttpsSlot;
             if (!slot.Wait(0))
             {
-                return Task.FromResult(NetworkProbeStatus.TimedOut);
+                return Task.FromResult(HttpsTimeout());
             }
             Stopwatch timer = Stopwatch.StartNew();
             return Task.Run(delegate
@@ -1780,7 +2274,7 @@ namespace PcManagerLite
                 catch (Exception ex)
                 {
                     FileLogger.Write("HTTPS 路径检测失败: " + ex);
-                    return NetworkProbeStatus.Failed;
+                    return new HttpsProbeResult { Status = NetworkProbeStatus.Failed };
                 }
                 finally
                 {
@@ -1789,90 +2283,166 @@ namespace PcManagerLite
             });
         }
 
-        private static async Task<NetworkProbeStatus> ProbeDnsAsync()
+        private static async Task<NetworkProbeStatus> ProbeDnsAsync(NetworkReport adapter)
         {
-            Task<bool> first = ResolveProbeHost(0);
-            Task<bool> second = ResolveProbeHost(1);
-            Task<bool> completed = await Task.WhenAny(first, second).ConfigureAwait(false);
-            bool resolved = await completed.ConfigureAwait(false) ||
-                await (completed == first ? second : first).ConfigureAwait(false);
-            return resolved ? NetworkProbeStatus.Passed : NetworkProbeStatus.Failed;
+            Task<NetworkProbeStatus> first = ResolveProbeHost(0, adapter);
+            Task<NetworkProbeStatus> second = ResolveProbeHost(1, adapter);
+            Task<NetworkProbeStatus> completed = await Task.WhenAny(first, second).ConfigureAwait(false);
+            NetworkProbeStatus firstResult = await completed.ConfigureAwait(false);
+            if (firstResult == NetworkProbeStatus.Passed)
+            {
+                return firstResult;
+            }
+            NetworkProbeStatus other = await (completed == first ? second : first).ConfigureAwait(false);
+            return other == NetworkProbeStatus.Passed || firstResult != NetworkProbeStatus.TimedOut ? other : firstResult;
         }
 
-        private static Task<bool> ResolveProbeHost(int index)
+        private static Task<NetworkProbeStatus> ResolveProbeHost(int index, NetworkReport adapter)
         {
             lock (PendingDns)
             {
-                Task<bool> pending = PendingDns[index];
+                Task<NetworkProbeStatus> pending = PendingDns[index];
                 if (pending == null || pending.IsCompleted)
                 {
                     pending = ResolveHostAsync(HttpsTargets[index].Host);
                     PendingDns[index] = pending;
+                    PendingDnsAdapters[index] = adapter;
                 }
-                return pending;
+                return adapter.MatchesAdapter(PendingDnsAdapters[index])
+                    ? pending : Task.FromResult(NetworkProbeStatus.TimedOut);
             }
         }
 
-        private static async Task<bool> ResolveHostAsync(string host)
+        private static async Task<NetworkProbeStatus> ResolveHostAsync(string host)
         {
             try
             {
                 IPAddress[] addresses = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
-                return addresses.Length != 0;
+                return addresses.Length != 0 ? NetworkProbeStatus.Passed : NetworkProbeStatus.Failed;
             }
             catch (Exception ex)
             {
                 FileLogger.Write("DNS 检测失败 (" + host + "): " + ex.GetType().Name);
-                return false;
+                return NetworkProbeStatus.Failed;
             }
         }
 
-        private static NetworkProbeStatus ProbeHttps(IWebProxy proxy, Stopwatch timer)
+        private static HttpsProbeResult ProbeHttps(IWebProxy proxy, Stopwatch timer)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            bool timedOut = false;
+            HttpsProbeResult best = HttpsTimeout();
+            List<string> observations = new List<string>();
+            bool connectFailures = true;
             foreach (Uri target in HttpsTargets)
             {
                 int remaining = ProbeBudgetMs - (int)timer.ElapsedMilliseconds;
                 if (remaining <= 0)
                 {
-                    return NetworkProbeStatus.TimedOut;
+                    break;
                 }
-                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(target);
-                request.Proxy = proxy;
-                request.Method = "HEAD";
-                request.UserAgent = "PcManagerLite";
-                request.AllowAutoRedirect = false;
-                request.Timeout = Math.Min(HttpsRequestTimeoutMs, remaining);
-                request.ReadWriteTimeout = request.Timeout;
-                try
+                HttpsProbeResult attempt = ProbeHttpsTarget(target, proxy, Math.Min(HttpsRequestTimeoutMs, remaining));
+                observations.Add(target.Host + " " + DescribeHttps(attempt));
+                connectFailures &= attempt.Error == WebExceptionStatus.ConnectFailure;
+                if (attempt.Status == NetworkProbeStatus.Passed)
                 {
-                    Task<WebResponse> pending = request.GetResponseAsync();
-                    if (Task.WaitAny(new Task[] { pending }, request.Timeout) < 0)
-                    {
-                        timedOut = true;
-                        request.Abort();
-                        pending.ContinueWith(CloseAbortedResponse, TaskScheduler.Default);
-                        continue;
-                    }
-                    using (HttpWebResponse response = (HttpWebResponse)pending.GetAwaiter().GetResult())
-                    {
-                        if ((int)response.StatusCode < 400)
-                        {
-                            return NetworkProbeStatus.Passed;
-                        }
-                    }
+                    best = attempt;
+                    break;
                 }
-                catch (WebException ex)
+                if (FailurePriority(attempt) > FailurePriority(best))
                 {
-                    timedOut |= ex.Status == WebExceptionStatus.Timeout;
-                    if (ex.Response != null)
-                    {
-                        ex.Response.Close();
-                    }
+                    best = attempt;
                 }
             }
-            return timedOut ? NetworkProbeStatus.TimedOut : NetworkProbeStatus.Failed;
+            best.Detail = String.Join("；", observations);
+            if (proxy != null && connectFailures && observations.Count == HttpsTargets.Length &&
+                timer.ElapsedMilliseconds < ProbeBudgetMs)
+            {
+                try
+                {
+                    Uri first = proxy.GetProxy(HttpsTargets[0]);
+                    if (first != null && first.IsLoopback && first.Equals(proxy.GetProxy(HttpsTargets[1])))
+                    {
+                        best.ConfirmedLocalProxy = first;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.Write("无法核对 HTTPS 实际代理路径: " + ex.GetType().Name);
+                }
+            }
+            return best;
+        }
+
+        private static HttpsProbeResult ProbeHttpsTarget(Uri target, IWebProxy proxy, int timeout)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(target);
+            request.Proxy = proxy;
+            request.Method = "HEAD";
+            request.UserAgent = "PcManagerLite";
+            request.AllowAutoRedirect = false;
+            request.Timeout = timeout;
+            request.ReadWriteTimeout = timeout;
+            try
+            {
+                Task<WebResponse> pending = request.GetResponseAsync();
+                if (Task.WaitAny(new Task[] { pending }, timeout) < 0)
+                {
+                    request.Abort();
+                    pending.ContinueWith(CloseAbortedResponse, TaskScheduler.Default);
+                    return HttpsTimeout();
+                }
+                using (HttpWebResponse response = (HttpWebResponse)pending.GetAwaiter().GetResult())
+                {
+                    int code = (int)response.StatusCode;
+                    return new HttpsProbeResult
+                    {
+                        Status = code >= 200 && code < 400 ? NetworkProbeStatus.Passed : NetworkProbeStatus.Failed,
+                        HttpStatus = code
+                    };
+                }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse response = ex.Response as HttpWebResponse;
+                HttpsProbeResult result = new HttpsProbeResult
+                {
+                    Status = ex.Status == WebExceptionStatus.Timeout ? NetworkProbeStatus.TimedOut : NetworkProbeStatus.Failed,
+                    Error = ex.Status,
+                    HttpStatus = response == null ? 0 : (int)response.StatusCode
+                };
+                if (ex.Response != null)
+                {
+                    ex.Response.Close();
+                }
+                return result;
+            }
+        }
+
+        private static int FailurePriority(HttpsProbeResult probe)
+        {
+            if (probe.HttpStatus == 407 || probe.Error == WebExceptionStatus.ProxyNameResolutionFailure) return 4;
+            if (IsTlsError(probe)) return 3;
+            if (probe.HttpStatus >= 400) return 2;
+            return probe.Status == NetworkProbeStatus.Failed ? 1 : 0;
+        }
+
+        public static string DescribeHttps(HttpsProbeResult probe)
+        {
+            if (probe.Status == NetworkProbeStatus.NotRun) return "未检测";
+            if (probe.Status == NetworkProbeStatus.Passed) return "通过（HTTP " + probe.HttpStatus + "）";
+            if (probe.HttpStatus == 407) return "需要代理认证（HTTP 407）";
+            if (probe.HttpStatus >= 400) return "收到 HTTP " + probe.HttpStatus + " 错误";
+            if (probe.Status == NetworkProbeStatus.TimedOut) return "超时";
+            switch (probe.Error)
+            {
+                case WebExceptionStatus.ProxyNameResolutionFailure: return "无法解析代理地址";
+                case WebExceptionStatus.NameResolutionFailure: return "无法解析测试域名";
+                case WebExceptionStatus.TrustFailure: return "服务器证书校验失败";
+                case WebExceptionStatus.SecureChannelFailure: return "无法建立 TLS 安全连接";
+                case WebExceptionStatus.ConnectFailure: return "无法建立连接";
+                case WebExceptionStatus.ConnectionClosed: return "连接被关闭";
+                default: return "未通过";
+            }
         }
 
         private static void CloseAbortedResponse(Task<WebResponse> pending)
@@ -1920,11 +2490,11 @@ namespace PcManagerLite
             }
             if (!restore)
             {
-                Task<NetworkProbeStatus> windows = StartHttpsProbe(true);
-                Task<NetworkProbeStatus> direct = StartHttpsProbe(false);
+                Task<HttpsProbeResult> windows = StartHttpsProbe(true);
+                Task<HttpsProbeResult> direct = StartHttpsProbe(false);
                 Task.WaitAll(new Task[] { windows, direct }, ProbeBudgetMs);
-                if (CompletedResult(windows, NetworkProbeStatus.TimedOut) != NetworkProbeStatus.Failed ||
-                    CompletedResult(direct, NetworkProbeStatus.TimedOut) != NetworkProbeStatus.Passed ||
+                if (!expected.Equals(CompletedResult(windows, HttpsTimeout()).ConfirmedLocalProxy) ||
+                    CompletedResult(direct, HttpsTimeout()).Status != NetworkProbeStatus.Passed ||
                     !IsProxyPortClosed(expected))
                 {
                     return "代理状态已变化，请重新检测。";

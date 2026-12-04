@@ -6,12 +6,12 @@
 # src\app.manifest、README.md 的版本行、dist\version.js、dist\version.json
 # 与 dist\SHA256.txt 都由本脚本自动生成/同步。
 # ============================================================
-$Version = "2.8.0"
+$Version = "2.9.0"
 $ReleaseNotes = @(
-    "网络诊断分别检查系统代理、HTTPS 直连、DNS 与 Ping；可暂停失效的本机手动代理并恢复",
-    "首页改为显示待处理事项和系统盘余量，提供清理、软件更新和网络入口",
-    "清理前可预览目录与预计释放量，回收站、Windows.old 等高影响项目需额外确认",
-    "软件管理支持通过 WinGet 检查和选择更新，逐项显示执行结果"
+    "网络诊断显示故障原因、检测依据与下一步操作，区分代理、DNS、证书和连接问题",
+    "内置可离线搜索的网络故障手册，可按症状或错误码查找并使用对应的修复入口",
+    "旧缓存列表按文件显示来源、更新时间、体积和路径，默认不勾选",
+    "清理前确认选中范围，保护已变化、正在使用和受系统保护的文件"
 )
 
 $compiler = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -80,6 +80,7 @@ New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 $sources = @(
     (Join-Path $root "src\ManagerServices.cs"),
     (Join-Path $root "src\ManagerUi.cs"),
+    (Join-Path $root "src\NetworkHelp.cs"),
     $assemblyInfo
 )
 
