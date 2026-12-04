@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Management;
 using System.Security.Cryptography;
 using System.Web.Script.Serialization;
@@ -1467,10 +1468,19 @@ namespace PcManagerLite
         }
     }
 
+    internal enum NetworkProbeStatus
+    {
+        NotRun,
+        Passed,
+        Failed,
+        TimedOut
+    }
+
     internal sealed class NetworkReport
     {
         public bool Available;
         public bool Tested;
+        public string AdapterId;
         public string AdapterName = "未检测到";
         public string LinkSpeed = "-";
         public string LocalAddress = "-";
@@ -1480,14 +1490,28 @@ namespace PcManagerLite
         public double InternetLatencyMs;
         public double JitterMs;
         public double PacketLossPercent;
-        public bool DnsResolved;
-        public bool InternetReachable;
-        public bool HttpsReachable;
-        public bool DirectHttpsReachable;
+        public int GatewayPingReplies;
+        public int GatewayPingAttempts;
+        public int InternetPingReplies;
+        public int InternetPingAttempts;
+        public NetworkProbeStatus WindowsHttps;
+        public NetworkProbeStatus DirectHttps;
+        public NetworkProbeStatus Dns;
         public Uri StaleLocalProxy;
-        public string ProxyStatus = "待检测";
         public string Summary = "尚未检测";
-        public DateTime CheckedAt = DateTime.Now;
+        public DateTime CheckedAt;
+        public TimeSpan Duration;
+
+        public bool HttpsReachable { get { return WindowsHttps == NetworkProbeStatus.Passed; } }
+        public bool DirectHttpsReachable { get { return DirectHttps == NetworkProbeStatus.Passed; } }
+        public bool DnsResolved { get { return Dns == NetworkProbeStatus.Passed; } }
+
+        public bool MatchesAdapter(NetworkReport other)
+        {
+            return other != null && Available == other.Available &&
+                AdapterId == other.AdapterId && LocalAddress == other.LocalAddress &&
+                Gateway == other.Gateway && DnsServers == other.DnsServers;
+        }
     }
 
     internal sealed class RepairResult
@@ -1499,81 +1523,136 @@ namespace PcManagerLite
 
     internal static class NetworkDiagnostics
     {
+        private const int ProbeBudgetMs = 6000;
+        private const int HttpsRequestTimeoutMs = 2400;
+        public const string InternetPingTarget = "223.5.5.5";
+
         private static readonly Uri[] HttpsTargets =
         {
             new Uri("https://jokerx.top/"),
             new Uri("https://www.microsoft.com/")
         };
+        private static readonly SemaphoreSlim WindowsHttpsSlot = new SemaphoreSlim(1, 1);
+        private static readonly SemaphoreSlim DirectHttpsSlot = new SemaphoreSlim(1, 1);
+        private static readonly Task<bool>[] PendingDns = new Task<bool>[HttpsTargets.Length];
+
+        [DllImport("iphlpapi.dll")]
+        private static extern uint GetBestInterface(uint destination, out uint interfaceIndex);
 
         public static NetworkReport ReadAdapter()
         {
             NetworkReport report = new NetworkReport();
             try
             {
-                NetworkInterface selected = null;
+                uint routeIndex;
+                bool hasRoute = GetBestInterface(
+                    BitConverter.ToUInt32(IPAddress.Parse(InternetPingTarget).GetAddressBytes(), 0),
+                    out routeIndex) == 0;
+                int bestPriority = 0;
+                long bestSpeed = -1;
                 foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
                     if (ni.OperationalStatus != OperationalStatus.Up ||
-                        ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Loopback)
                     {
                         continue;
                     }
-                    if (selected == null || ni.Speed > selected.Speed)
-                    {
-                        selected = ni;
-                    }
-                }
 
-                if (selected == null)
-                {
-                    report.Summary = "没有可用的网络连接";
-                    return report;
-                }
+                    IPInterfaceProperties properties;
+                    try
+                    {
+                        properties = ni.GetIPProperties();
+                    }
+                    catch (NetworkInformationException)
+                    {
+                        continue;
+                    }
 
-                report.Available = true;
-                report.AdapterName = selected.Name;
-                report.LinkSpeed = FormatLinkSpeed(selected.Speed);
-                IPInterfaceProperties properties = selected.GetIPProperties();
-                try
-                {
-                    IPv4InterfaceProperties ipv4Properties = properties.GetIPv4Properties();
-                    if (ipv4Properties != null && ipv4Properties.IsDhcpEnabled)
+                    IPAddress ipv4 = null;
+                    IPAddress ipv6 = null;
+                    foreach (UnicastIPAddressInformation entry in properties.UnicastAddresses)
                     {
-                        report.AdapterName += " · DHCP";
+                        IPAddress address = entry.Address;
+                        if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) ||
+                            address.Equals(IPAddress.IPv6Any) ||
+                            (entry.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred &&
+                             entry.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Deprecated))
+                        {
+                            continue;
+                        }
+                        if (address.AddressFamily == AddressFamily.InterNetwork && ipv4 == null)
+                        {
+                            ipv4 = address;
+                        }
+                        else if (address.AddressFamily == AddressFamily.InterNetworkV6 &&
+                            (ipv6 == null || (ipv6.IsIPv6LinkLocal && !address.IsIPv6LinkLocal)))
+                        {
+                            ipv6 = address;
+                        }
                     }
-                }
-                catch
-                {
-                }
+                    if (ipv4 == null && ipv6 == null)
+                    {
+                        continue;
+                    }
 
-                foreach (UnicastIPAddressInformation address in properties.UnicastAddresses)
-                {
-                    if (address.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    IPAddress gateway = null;
+                    foreach (GatewayIPAddressInformation entry in properties.GatewayAddresses)
                     {
-                        report.LocalAddress = address.Address.ToString();
-                        break;
+                        IPAddress address = entry.Address;
+                        if (address.AddressFamily == AddressFamily.InterNetwork && ipv4 != null &&
+                            !address.Equals(IPAddress.Any))
+                        {
+                            gateway = address;
+                            break;
+                        }
+                        if (address.AddressFamily == AddressFamily.InterNetworkV6 && ipv6 != null &&
+                            !address.Equals(IPAddress.IPv6Any) && gateway == null)
+                        {
+                            gateway = address;
+                        }
                     }
-                }
-                foreach (GatewayIPAddressInformation gateway in properties.GatewayAddresses)
-                {
-                    if (gateway.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    IPv4InterfaceProperties ipv4Properties = null;
+                    if (ipv4 != null)
                     {
-                        report.Gateway = gateway.Address.ToString();
-                        break;
+                        try { ipv4Properties = properties.GetIPv4Properties(); }
+                        catch (NetworkInformationException) { }
                     }
-                }
-                List<string> dns = new List<string>();
-                foreach (IPAddress address in properties.DnsAddresses)
-                {
-                    if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                    bool isBestRoute = hasRoute && ipv4Properties != null &&
+                        ipv4Properties.Index == routeIndex;
+                    if (isBestRoute && gateway != null && gateway.AddressFamily != AddressFamily.InterNetwork)
+                    {
+                        gateway = null;
+                    }
+                    int priority = isBestRoute ? 3 : gateway == null ? 1 : 2;
+                    long speed = ni.Speed;
+                    if (priority < bestPriority || (priority == bestPriority && speed <= bestSpeed))
+                    {
+                        continue;
+                    }
+
+                    IPAddress local = !isBestRoute && gateway != null && gateway.AddressFamily == AddressFamily.InterNetworkV6
+                        ? ipv6 : ipv4 ?? ipv6;
+                    List<string> dns = new List<string>();
+                    foreach (IPAddress address in properties.DnsAddresses)
                     {
                         dns.Add(address.ToString());
                     }
+                    report.Available = true;
+                    report.AdapterId = ni.Id;
+                    report.AdapterName = ni.Name;
+                    if (local.AddressFamily == AddressFamily.InterNetwork &&
+                        ipv4Properties != null && ipv4Properties.IsDhcpEnabled)
+                    {
+                        report.AdapterName += " · DHCP";
+                    }
+                    report.LinkSpeed = FormatLinkSpeed(speed);
+                    report.LocalAddress = local.ToString();
+                    report.Gateway = gateway == null ? "-" : gateway.ToString();
+                    report.DnsServers = dns.Count > 0 ? String.Join(", ", dns.ToArray()) : "自动/未知";
+                    bestPriority = priority;
+                    bestSpeed = speed;
                 }
-                report.DnsServers = dns.Count > 0 ? String.Join(", ", dns.ToArray()) : "自动/未知";
-                report.InternetReachable = NetworkInterface.GetIsNetworkAvailable();
-                report.Summary = report.InternetReachable ? "网络已连接" : "网络未连接";
+                report.Summary = report.Available ? "网卡已连接，可开始检测" : "没有可用的网络连接";
             }
             catch (Exception ex)
             {
@@ -1585,131 +1664,231 @@ namespace PcManagerLite
 
         public static NetworkReport Test(Action<string> progress)
         {
+            Stopwatch timer = Stopwatch.StartNew();
             NetworkReport report = ReadAdapter();
-            if (!report.Available)
-            {
-                return report;
-            }
             report.Tested = true;
 
-            try
+            if (report.Available)
             {
                 if (progress != null)
                 {
-                    progress("正在测试网关延迟…");
+                    progress("正在检查 HTTPS、DNS 和 Ping…");
                 }
-                PingSample gateway = PingAddress(report.Gateway, 4, 900);
-                report.GatewayLatencyMs = gateway.AverageMs;
 
-                if (progress != null)
+                Task<NetworkProbeStatus> windows = StartHttpsProbe(true);
+                Task<NetworkProbeStatus> direct = StartHttpsProbe(false);
+                Task<NetworkProbeStatus> dns = ProbeDnsAsync();
+                Task<PingSample> gateway = Task.Run(() => PingAddress(report.Gateway, 4, 800));
+                Task<PingSample> internet = Task.Run(() => PingAddress(InternetPingTarget, 5, 900));
+                Task.WaitAll(new Task[] { windows, direct, dns, gateway, internet }, ProbeBudgetMs);
+
+                report.WindowsHttps = CompletedResult(windows, NetworkProbeStatus.TimedOut);
+                report.DirectHttps = CompletedResult(direct, NetworkProbeStatus.TimedOut);
+                report.Dns = CompletedResult(dns, NetworkProbeStatus.TimedOut);
+                PingSample gatewaySample = CompletedResult(gateway, null);
+                if (gatewaySample != null)
                 {
-                    progress("正在检查 HTTPS 和 Windows 代理…");
+                    report.GatewayLatencyMs = gatewaySample.AverageMs;
+                    report.GatewayPingReplies = gatewaySample.SuccessCount;
+                    report.GatewayPingAttempts = gatewaySample.AttemptCount;
                 }
-                IWebProxy systemProxy = WebRequest.GetSystemWebProxy();
-                report.HttpsReachable = ProbeHttps(systemProxy);
-                if (!report.HttpsReachable)
+                PingSample internetSample = CompletedResult(internet, null);
+                if (internetSample != null)
                 {
-                    report.DirectHttpsReachable = ProbeHttps(null);
-                    int flags;
-                    Uri manualProxy = ReadManualLocalProxy();
-                    if (report.DirectHttpsReachable && manualProxy != null &&
-                        ProxyFlags(false, 0, out flags) && (flags & ManualProxyFlag) != 0 &&
-                        (flags & AutoConfigFlag) == 0 && IsProxyPortClosed(manualProxy))
+                    report.InternetLatencyMs = internetSample.AverageMs;
+                    report.PacketLossPercent = internetSample.LossPercent;
+                    report.JitterMs = internetSample.JitterMs;
+                    report.InternetPingReplies = internetSample.SuccessCount;
+                    report.InternetPingAttempts = internetSample.AttemptCount;
+                }
+
+                if (report.WindowsHttps == NetworkProbeStatus.Failed && report.DirectHttpsReachable)
+                {
+                    try
                     {
-                        report.StaleLocalProxy = manualProxy;
-                    }
-                }
-                report.ProxyStatus = report.StaleLocalProxy != null ? "本机代理端口无响应" :
-                    report.DirectHttpsReachable ? "直连可用，Windows 路径失败" :
-                    report.HttpsReachable ? "Windows 路径可用" : "HTTPS 路径均未通过";
-
-                PingSample internet = PingAddress("223.5.5.5", 5, 1200);
-                report.InternetLatencyMs = internet.AverageMs;
-                report.PacketLossPercent = internet.LossPercent;
-                report.JitterMs = internet.JitterMs;
-                report.InternetReachable = report.HttpsReachable;
-
-                if (progress != null)
-                {
-                    progress("正在测试域名解析…");
-                }
-                try
-                {
-                    IAsyncResult pending = Dns.BeginGetHostAddresses(HttpsTargets[0].Host, null, null);
-                    using (WaitHandle completed = pending.AsyncWaitHandle)
-                    {
-                        if (completed.WaitOne(2000))
+                        int flags;
+                        Uri manualProxy = ReadManualLocalProxy();
+                        if (manualProxy != null && ProxyFlags(false, 0, out flags) &&
+                            (flags & ManualProxyFlag) != 0 && (flags & AutoConfigFlag) == 0 &&
+                            IsProxyPortClosed(manualProxy))
                         {
-                            report.DnsResolved = Dns.EndGetHostAddresses(pending).Length > 0;
+                            report.StaleLocalProxy = manualProxy;
                         }
                     }
-                }
-                catch
-                {
-                    report.DnsResolved = false;
+                    catch (Exception ex)
+                    {
+                        FileLogger.Write("读取 Windows 代理状态失败: " + ex);
+                    }
                 }
 
-                if (report.StaleLocalProxy != null)
+                report.Summary = GetSummary(report);
+                NetworkReport current = ReadAdapter();
+                if (!report.MatchesAdapter(current))
                 {
-                    report.Summary = "直连可用，本机代理未启动";
+                    current.Summary = "网络连接已变化，请重新检测";
+                    return current;
                 }
-                else if (report.DirectHttpsReachable)
-                {
-                    report.Summary = "直连可用，请检查 Windows 代理";
-                }
-                else if (report.HttpsReachable)
-                {
-                    report.Summary = "HTTPS 连接正常";
-                }
-                else if (!report.DnsResolved)
-                {
-                    report.Summary = "HTTPS 未通过，域名解析异常";
-                }
-                else
-                {
-                    report.Summary = "HTTPS 未通过，请检查连接";
-                }
-                report.CheckedAt = DateTime.Now;
+                report.LinkSpeed = current.LinkSpeed;
             }
-            catch (Exception ex)
-            {
-                report.Summary = "网络检测失败";
-                FileLogger.Write("网络检测失败: " + ex);
-            }
+            report.CheckedAt = DateTime.Now;
+            report.Duration = timer.Elapsed;
             return report;
         }
 
-        private static bool ProbeHttps(IWebProxy proxy)
+        private static string GetSummary(NetworkReport report)
         {
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            foreach (Uri target in HttpsTargets)
+            if (report.HttpsReachable)
+            {
+                return report.DirectHttpsReachable ? "HTTPS 连接正常" : "Windows 路径可用";
+            }
+            if (report.DirectHttpsReachable)
+            {
+                return report.StaleLocalProxy != null
+                    ? "直连可用，本机代理未启动"
+                    : "直连可用，请检查 Windows 代理";
+            }
+            if (report.Dns == NetworkProbeStatus.Failed)
+            {
+                return "HTTPS 未通过，本机 DNS 解析失败";
+            }
+            return report.WindowsHttps == NetworkProbeStatus.TimedOut ||
+                report.DirectHttps == NetworkProbeStatus.TimedOut
+                ? "HTTPS 检测超时，请重试"
+                : "HTTPS 未通过，请检查网络连接";
+        }
+
+        private static T CompletedResult<T>(Task<T> task, T fallback)
+        {
+            return task.Status == TaskStatus.RanToCompletion ? task.Result : fallback;
+        }
+
+        private static Task<NetworkProbeStatus> StartHttpsProbe(bool useWindowsProxy)
+        {
+            // 系统代理发现和 DNS 可能超过请求时限，每条路径保留一个后台请求。
+            SemaphoreSlim slot = useWindowsProxy ? WindowsHttpsSlot : DirectHttpsSlot;
+            if (!slot.Wait(0))
+            {
+                return Task.FromResult(NetworkProbeStatus.TimedOut);
+            }
+            Stopwatch timer = Stopwatch.StartNew();
+            return Task.Run(delegate
             {
                 try
                 {
-                    HttpWebRequest request = (HttpWebRequest)WebRequest.Create(target);
-                    request.Proxy = proxy;
-                    request.Method = "HEAD";
-                    request.UserAgent = "PcManagerLite";
-                    request.AllowAutoRedirect = false;
-                    request.Timeout = 4500;
-                    request.ReadWriteTimeout = 4500;
-                    using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                    return ProbeHttps(useWindowsProxy ? WebRequest.GetSystemWebProxy() : null, timer);
+                }
+                catch (Exception ex)
+                {
+                    FileLogger.Write("HTTPS 路径检测失败: " + ex);
+                    return NetworkProbeStatus.Failed;
+                }
+                finally
+                {
+                    slot.Release();
+                }
+            });
+        }
+
+        private static async Task<NetworkProbeStatus> ProbeDnsAsync()
+        {
+            Task<bool> first = ResolveProbeHost(0);
+            Task<bool> second = ResolveProbeHost(1);
+            Task<bool> completed = await Task.WhenAny(first, second).ConfigureAwait(false);
+            bool resolved = await completed.ConfigureAwait(false) ||
+                await (completed == first ? second : first).ConfigureAwait(false);
+            return resolved ? NetworkProbeStatus.Passed : NetworkProbeStatus.Failed;
+        }
+
+        private static Task<bool> ResolveProbeHost(int index)
+        {
+            lock (PendingDns)
+            {
+                Task<bool> pending = PendingDns[index];
+                if (pending == null || pending.IsCompleted)
+                {
+                    pending = ResolveHostAsync(HttpsTargets[index].Host);
+                    PendingDns[index] = pending;
+                }
+                return pending;
+            }
+        }
+
+        private static async Task<bool> ResolveHostAsync(string host)
+        {
+            try
+            {
+                IPAddress[] addresses = await Dns.GetHostAddressesAsync(host).ConfigureAwait(false);
+                return addresses.Length != 0;
+            }
+            catch (Exception ex)
+            {
+                FileLogger.Write("DNS 检测失败 (" + host + "): " + ex.GetType().Name);
+                return false;
+            }
+        }
+
+        private static NetworkProbeStatus ProbeHttps(IWebProxy proxy, Stopwatch timer)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            bool timedOut = false;
+            foreach (Uri target in HttpsTargets)
+            {
+                int remaining = ProbeBudgetMs - (int)timer.ElapsedMilliseconds;
+                if (remaining <= 0)
+                {
+                    return NetworkProbeStatus.TimedOut;
+                }
+                HttpWebRequest request = (HttpWebRequest)WebRequest.Create(target);
+                request.Proxy = proxy;
+                request.Method = "HEAD";
+                request.UserAgent = "PcManagerLite";
+                request.AllowAutoRedirect = false;
+                request.Timeout = Math.Min(HttpsRequestTimeoutMs, remaining);
+                request.ReadWriteTimeout = request.Timeout;
+                try
+                {
+                    Task<WebResponse> pending = request.GetResponseAsync();
+                    if (Task.WaitAny(new Task[] { pending }, request.Timeout) < 0)
+                    {
+                        timedOut = true;
+                        request.Abort();
+                        pending.ContinueWith(CloseAbortedResponse, TaskScheduler.Default);
+                        continue;
+                    }
+                    using (HttpWebResponse response = (HttpWebResponse)pending.GetAwaiter().GetResult())
                     {
                         if ((int)response.StatusCode < 400)
                         {
-                            return true;
+                            return NetworkProbeStatus.Passed;
                         }
                     }
                 }
                 catch (WebException ex)
                 {
+                    timedOut |= ex.Status == WebExceptionStatus.Timeout;
                     if (ex.Response != null)
                     {
                         ex.Response.Close();
                     }
                 }
             }
-            return false;
+            return timedOut ? NetworkProbeStatus.TimedOut : NetworkProbeStatus.Failed;
+        }
+
+        private static void CloseAbortedResponse(Task<WebResponse> pending)
+        {
+            if (pending.Status == TaskStatus.RanToCompletion)
+            {
+                pending.Result.Close();
+            }
+            else if (pending.IsFaulted)
+            {
+                WebException error = pending.Exception.GetBaseException() as WebException;
+                if (error != null && error.Response != null)
+                {
+                    error.Response.Close();
+                }
+            }
         }
 
         private const string InternetSettings = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -1718,6 +1897,13 @@ namespace PcManagerLite
         private const int ManualProxyFlag = 2;
         private const int AutoConfigFlag = 4;
         private const int PerConnectionOption = 75;
+
+        public static bool CanRestoreLocalProxy(Uri pausedProxy, int originalFlags)
+        {
+            int flags;
+            return pausedProxy.Equals(ReadManualLocalProxy()) && ProxyFlags(false, 0, out flags) &&
+                flags == ((originalFlags & ~ManualProxyFlag) | DirectFlag);
+        }
 
         public static string ChangeLocalProxy(Uri expected, int? originalFlags, out bool success, out int previousFlags)
         {
@@ -1732,10 +1918,17 @@ namespace PcManagerLite
             {
                 return "代理设置已变更或由策略管理，请到 Windows 代理设置核对。";
             }
-            if (!restore && (ProbeHttps(WebRequest.GetSystemWebProxy()) ||
-                !ProbeHttps(null) || !IsProxyPortClosed(expected)))
+            if (!restore)
             {
-                return "代理状态已变化，请重新检测。";
+                Task<NetworkProbeStatus> windows = StartHttpsProbe(true);
+                Task<NetworkProbeStatus> direct = StartHttpsProbe(false);
+                Task.WaitAll(new Task[] { windows, direct }, ProbeBudgetMs);
+                if (CompletedResult(windows, NetworkProbeStatus.TimedOut) != NetworkProbeStatus.Failed ||
+                    CompletedResult(direct, NetworkProbeStatus.TimedOut) != NetworkProbeStatus.Passed ||
+                    !IsProxyPortClosed(expected))
+                {
+                    return "代理状态已变化，请重新检测。";
+                }
             }
             int currentFlags;
             if (!expected.Equals(ReadManualLocalProxy()) || !ProxyFlags(false, 0, out currentFlags) ||
@@ -1813,7 +2006,7 @@ namespace PcManagerLite
                     IAsyncResult pending = client.BeginConnect(address, port, null, null);
                     using (WaitHandle completed = pending.AsyncWaitHandle)
                     {
-                        if (!completed.WaitOne(3500))
+                        if (!completed.WaitOne(300))
                         {
                             return false;
                         }
@@ -1923,6 +2116,7 @@ namespace PcManagerLite
                     List<double> successful = new List<double>();
                     for (int i = 0; i < attempts; i++)
                     {
+                        sample.AttemptCount++;
                         try
                         {
                             PingReply reply = ping.Send(address, timeout);
@@ -1941,7 +2135,7 @@ namespace PcManagerLite
                         }
                     }
                     sample.LossPercent =
-                        (attempts - sample.SuccessCount) * 100.0 / attempts;
+                        (sample.AttemptCount - sample.SuccessCount) * 100.0 / sample.AttemptCount;
                     if (successful.Count > 0)
                     {
                         double total = 0;
@@ -1982,6 +2176,7 @@ namespace PcManagerLite
 
         private sealed class PingSample
         {
+            public int AttemptCount;
             public int SuccessCount;
             public double AverageMs;
             public double LossPercent;

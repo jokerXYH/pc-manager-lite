@@ -7,6 +7,7 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -675,7 +676,7 @@ namespace PcManagerLite
         private SpacePage _spacePage;
         private SystemInfoPage _systemInfoPage;
         private GamePage _gamePage;
-        private NetworkPage _networkPage;
+        private readonly NetworkSession _networkSession = new NetworkSession();
         private StartupPage _startupPage;
         private RecoveryPage _recoveryPage;
         private SettingsPage _settingsPage;
@@ -707,6 +708,13 @@ namespace PcManagerLite
             _contentHost.Padding = new Padding(22, 18, 22, 18);
             Controls.Add(_contentHost);
             BuildWorkspace();
+            _networkSession.Changed += delegate
+            {
+                if (!IsDisposed)
+                {
+                    _dashboardPage.UpdateNetworkReport(_networkSession.Report);
+                }
+            };
             HandleCreated += delegate
             {
                 NativeSystem.ApplyWindowTheme(Handle, Palette.IsDark);
@@ -755,7 +763,6 @@ namespace PcManagerLite
             _spacePage = new SpacePage();
             _systemInfoPage = new SystemInfoPage();
             _gamePage = new GamePage(this);
-            _networkPage = new NetworkPage();
             _startupPage = new StartupPage();
             _recoveryPage = new RecoveryPage(this);
             _settingsPage = new SettingsPage(this, _settings);
@@ -767,7 +774,7 @@ namespace PcManagerLite
             _pages[ManagerView.Space] = _spacePage;
             _pages[ManagerView.SystemInfo] = _systemInfoPage;
             _pages[ManagerView.Game] = _gamePage;
-            _pages[ManagerView.Network] = _networkPage;
+            _pages[ManagerView.Network] = new NetworkPage(_networkSession);
             _pages[ManagerView.Startup] = _startupPage;
             _pages[ManagerView.Recovery] = _recoveryPage;
             _pages[ManagerView.Settings] = _settingsPage;
@@ -781,6 +788,14 @@ namespace PcManagerLite
 
             _dashboardPage.NavigateRequested += Navigate;
             _dashboardPage.QuickCheckRequested += StartQuickCheck;
+            if (_networkSession.Report != null)
+            {
+                _dashboardPage.UpdateNetworkReport(_networkSession.Report);
+            }
+            if (_quickChecking)
+            {
+                _dashboardPage.BeginQuickCheck();
+            }
         }
 
         public void SwitchTheme(string theme)
@@ -852,9 +867,17 @@ namespace PcManagerLite
         public void Navigate(ManagerView view)
         {
             _activeView = view;
-            foreach (KeyValuePair<ManagerView, Control> pair in _pages)
+            _contentHost.SuspendLayout();
+            try
             {
-                pair.Value.Visible = pair.Key == view;
+                foreach (KeyValuePair<ManagerView, Control> pair in _pages)
+                {
+                    pair.Value.Visible = pair.Key == view;
+                }
+            }
+            finally
+            {
+                _contentHost.ResumeLayout();
             }
             foreach (KeyValuePair<ManagerView, SidebarButton> pair in _navButtons)
             {
@@ -882,7 +905,7 @@ namespace PcManagerLite
             }
             if (view == ManagerView.Network)
             {
-                _networkPage.RefreshAdapter();
+                _networkSession.RefreshAdapter();
             }
             if (view == ManagerView.Startup)
             {
@@ -983,19 +1006,18 @@ namespace PcManagerLite
 
         public void UpdateKnownSystemState()
         {
+            _networkSession.RefreshAdapter();
             // 进程枚举与 WMI 查询较慢，放到后台线程执行，避免阻塞 UI。
             ThreadPool.QueueUserWorkItem(delegate
             {
                 MemoryMetrics memory = null;
                 GameSnapshot games = null;
                 string pageFile = null;
-                NetworkReport adapter = null;
                 try
                 {
                     memory = NativeSystem.GetMemory();
                     games = GameDetector.Snapshot();
                     pageFile = SystemOptimizer.GetPageFileDisplay();
-                    adapter = NetworkDiagnostics.ReadAdapter();
                 }
                 catch (Exception ex)
                 {
@@ -1003,7 +1025,7 @@ namespace PcManagerLite
                 }
                 SafeBeginInvoke(delegate
                 {
-                    _dashboardPage.UpdateKnownState(memory, pageFile, games, adapter);
+                    _dashboardPage.UpdateKnownState(memory, pageFile, games);
                 });
             });
         }
@@ -1048,8 +1070,8 @@ namespace PcManagerLite
             sidebar.Controls.Add(brand);
 
             Panel nav = new Panel();
-            nav.Dock = DockStyle.Top;
-            nav.Height = 544;
+            nav.Dock = DockStyle.Fill;
+            nav.AutoScroll = true;
             nav.Padding = new Padding(10, 6, 10, 0);
 
             AddSidebarButton(nav, ManagerView.Dashboard, "首页体检", NavIconKind.Home);
@@ -1064,7 +1086,6 @@ namespace PcManagerLite
             AddSidebarButton(nav, ManagerView.Recovery, "恢复中心", NavIconKind.Recovery);
             AddSidebarButton(nav, ManagerView.Settings, "设置", NavIconKind.Settings);
             sidebar.Controls.Add(nav);
-            nav.BringToFront();
 
             Panel footer = new Panel();
             footer.Dock = DockStyle.Bottom;
@@ -1114,7 +1135,7 @@ namespace PcManagerLite
             footer.Controls.Add(shortcut);
             footer.Controls.Add(privacy);
             sidebar.Controls.Add(footer);
-            footer.BringToFront();
+            nav.BringToFront();
             return sidebar;
         }
 
@@ -1132,7 +1153,7 @@ namespace PcManagerLite
             _navButtons[view] = button;
         }
 
-        private void StartQuickCheck()
+        private async void StartQuickCheck()
         {
             if (_quickChecking)
             {
@@ -1141,50 +1162,43 @@ namespace PcManagerLite
             _quickChecking = true;
             _dashboardPage.BeginQuickCheck();
 
-            ThreadPool.QueueUserWorkItem(delegate
+            CleanupScanResult cleanup = null;
+            NetworkReport network = null;
+            string error = null;
+            try
             {
-                CleanupScanResult cleanup = null;
-                NetworkReport network = null;
-                string error = null;
-                try
+                cleanup = await Task.Run(() => CleanupScanner.ScanAll(delegate(string text)
                 {
-                    cleanup = CleanupScanner.ScanAll(delegate(string text)
+                    SafeBeginInvoke(delegate
                     {
-                        SafeBeginInvoke(delegate
-                        {
-                            _dashboardPage.SetProgress(text);
-                        });
+                        _dashboardPage.SetProgress(text);
                     });
-                    network = NetworkDiagnostics.Test(delegate(string text)
-                    {
-                        SafeBeginInvoke(delegate
-                        {
-                            _dashboardPage.SetProgress(text);
-                        });
-                    });
-                }
-                catch (Exception ex)
+                }));
+                if (IsDisposed)
                 {
-                    error = ex.Message;
-                    FileLogger.Write("一键体检失败: " + ex);
+                    return;
                 }
+                _dashboardPage.SetProgress("正在检查 HTTPS、DNS 和 Ping…");
+                network = await _networkSession.CheckAsync();
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                FileLogger.Write("一键体检失败: " + ex);
+            }
 
-                SafeBeginInvoke(delegate
-                {
-                    _quickChecking = false;
-                    _dashboardPage.CompleteQuickCheck(cleanup, network, error);
-                    if (cleanup != null)
-                    {
-                        _cleanupPage.ApplyScanResult(cleanup);
-                    }
-                    if (network != null)
-                    {
-                        _networkPage.ApplyReport(network);
-                    }
-                    UpdateKnownSystemState();
-                    NativeSystem.TrimCurrentProcessWorkingSet();
-                });
-            });
+            _quickChecking = false;
+            if (IsDisposed)
+            {
+                return;
+            }
+            _dashboardPage.CompleteQuickCheck(cleanup, network, error);
+            if (cleanup != null)
+            {
+                _cleanupPage.ApplyScanResult(cleanup);
+            }
+            UpdateKnownSystemState();
+            NativeSystem.TrimCurrentProcessWorkingSet();
         }
 
         private void SafeBeginInvoke(Action action)
@@ -1202,11 +1216,10 @@ namespace PcManagerLite
         }
     }
 
-    internal sealed class SidebarButton : Control
+    internal sealed class SidebarButton : Button
     {
         private bool _hover;
         private bool _active;
-        private bool _keyboardFocus;
         private NavIconKind _iconKind;
 
         public NavIconKind IconKind
@@ -1221,6 +1234,10 @@ namespace PcManagerLite
 
         public SidebarButton()
         {
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            UseVisualStyleBackColor = false;
+            BackColor = Palette.Sidebar;
             SetStyle(
                 ControlStyles.UserPaint |
                 ControlStyles.AllPaintingInWmPaint |
@@ -1236,6 +1253,10 @@ namespace PcManagerLite
 
         public void SetActive(bool active)
         {
+            if (_active == active)
+            {
+                return;
+            }
             _active = active;
             ForeColor = active ? Color.White : Palette.SidebarMuted;
             Invalidate();
@@ -1255,29 +1276,12 @@ namespace PcManagerLite
             base.OnMouseLeave(e);
         }
 
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            _keyboardFocus = false;
-            Focus();
-            base.OnMouseDown(e);
-        }
-
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            _keyboardFocus = true;
-            if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space)
-            {
-                OnClick(EventArgs.Empty);
-                e.Handled = true;
-            }
-            base.OnKeyDown(e);
-        }
-
         protected override void OnPaint(PaintEventArgs e)
         {
+            e.Graphics.Clear(Palette.Sidebar);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             Color background = _active
-                ? Palette.Accent
+                ? _hover ? Palette.AccentHover : Palette.Accent
                 : _hover ? Palette.SidebarHover : Palette.Sidebar;
             using (GraphicsPath path = Ui.RoundedPath(
                 new Rectangle(
@@ -1314,7 +1318,7 @@ namespace PcManagerLite
                 _active ? Color.White : Palette.SidebarMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            if (Focused && _keyboardFocus)
+            if (Focused && ShowFocusCues)
             {
                 ControlPaint.DrawFocusRectangle(
                     e.Graphics,
@@ -1713,6 +1717,18 @@ namespace PcManagerLite
             string actionText,
             EventHandler action)
         {
+            Button unused;
+            return BuildPageHeader(title, description, actionText, action, out unused);
+        }
+
+        public static Control BuildPageHeader(
+            string title,
+            string description,
+            string actionText,
+            EventHandler action,
+            out Button button)
+        {
+            button = null;
             TableLayoutPanel panel = new TableLayoutPanel();
             panel.Dock = DockStyle.Fill;
             panel.Margin = new Padding(0);
@@ -1740,7 +1756,7 @@ namespace PcManagerLite
 
             if (!String.IsNullOrWhiteSpace(actionText) && action != null)
             {
-                Button button = CreateButton(actionText, true);
+                button = CreateButton(actionText, true);
                 button.Dock = DockStyle.Fill;
                 button.Margin = new Padding(12, 15, 0, 15);
                 button.Click += action;
@@ -1819,7 +1835,9 @@ namespace PcManagerLite
         private readonly Label _networkValue;
         private readonly Label _junkValue;
         private readonly Label _networkCardValue;
-        private NetworkReport _lastNetworkReport;
+        private bool _showCheckResult;
+        private bool _cleanupChecked;
+        private bool _hasRecommendedCleanup;
 
         public DashboardPage()
         {
@@ -2034,8 +2052,7 @@ namespace PcManagerLite
         public void UpdateKnownState(
             MemoryMetrics memory,
             string pageFile,
-            GameSnapshot games,
-            NetworkReport network)
+            GameSnapshot games)
         {
             if (memory != null)
             {
@@ -2057,28 +2074,20 @@ namespace PcManagerLite
                 games != null && games.RunningGames.Count > 0
                     ? Palette.Success
                     : Palette.Ink;
-            if (network != null && _lastNetworkReport != null &&
-                network.Available == _lastNetworkReport.Available &&
-                network.AdapterName == _lastNetworkReport.AdapterName &&
-                network.LocalAddress == _lastNetworkReport.LocalAddress &&
-                network.Gateway == _lastNetworkReport.Gateway)
-            {
-                network = _lastNetworkReport;
-            }
-            else
-            {
-                _lastNetworkReport = null;
-            }
-            _networkValue.Text = network == null ? "未检测到" : network.Summary;
-            _networkValue.ForeColor = network == null || !network.Available ? Palette.Danger :
-                !network.Tested ? Palette.Muted : network.HttpsReachable ? Palette.Success : Palette.Warning;
-            if (network != null)
-            {
-                _networkCardValue.Text = network.Tested ? network.Summary : network.Available
-                    ? network.AdapterName + " · " + network.LinkSpeed
-                    : "未连接";
-            }
             RefreshDiskSpace();
+        }
+
+        public void UpdateNetworkReport(NetworkReport network)
+        {
+            _networkValue.Text = network == null ? "正在读取" : network.Summary;
+            _networkValue.ForeColor = network == null ? Palette.Muted : !network.Available ? Palette.Danger :
+                !network.Tested ? Palette.Muted : network.HttpsReachable ? Palette.Success : Palette.Warning;
+            _networkCardValue.Text = network == null ? "正在读取" : network.Tested ? network.Summary :
+                network.Available ? network.AdapterName + " · " + network.LinkSpeed : "未连接";
+            if (_showCheckResult)
+            {
+                UpdateActionCount(network);
+            }
         }
 
         private void RefreshDiskSpace()
@@ -2096,6 +2105,7 @@ namespace PcManagerLite
 
         public void BeginQuickCheck()
         {
+            _showCheckResult = false;
             _checkButton.Enabled = false;
             _checkButton.Text = "正在体检…";
             _checkButtonLabel.Text = "扫描中，不会自动删除文件";
@@ -2137,10 +2147,10 @@ namespace PcManagerLite
                     }
                 }
             }
-            bool networkNeedsAttention = network != null && !network.HttpsReachable;
-            int actions = (recommended > 0 ? 1 : 0) + (networkNeedsAttention ? 1 : 0);
-            _checkResult.Text = actions > 0 ? actions + " 项可处理" :
-                cleanupChecked && network != null ? "暂无待处理事项" : "检查未完成";
+            _cleanupChecked = cleanupChecked;
+            _hasRecommendedCleanup = recommended > 0;
+            _showCheckResult = true;
+            UpdateActionCount(network);
             RefreshDiskSpace();
             _scoreHint.ForeColor = Palette.Muted;
             _scoreHint.Text = String.Format(
@@ -2149,13 +2159,15 @@ namespace PcManagerLite
 
             _junkValue.Text = !cleanupChecked ? "清理扫描未完成" :
                 recommended > 0 ? Format.Bytes(recommended) + " 建议清理" : "暂无推荐清理项";
-            if (network != null)
-            {
-                _lastNetworkReport = network;
-                _networkCardValue.Text = network.Summary;
-                _networkValue.Text = network.Summary;
-                _networkValue.ForeColor = network.HttpsReachable ? Palette.Success : Palette.Warning;
-            }
+        }
+
+        private void UpdateActionCount(NetworkReport network)
+        {
+            bool networkChecked = network != null && network.Tested;
+            int actions = (_hasRecommendedCleanup ? 1 : 0) +
+                (networkChecked && !network.HttpsReachable ? 1 : 0);
+            _checkResult.Text = actions > 0 ? actions + " 项可处理" :
+                _cleanupChecked && networkChecked ? "暂无待处理事项" : "检查未完成";
         }
 
         private Label AddQuickCard(
@@ -3699,169 +3711,406 @@ namespace PcManagerLite
         }
     }
 
+    internal sealed class NetworkSession
+    {
+        private readonly Queue<string> _records = new Queue<string>();
+        private bool _refreshing;
+        private Task<NetworkReport> _check;
+        private Task<bool> _repair;
+
+        public event Action Changed;
+        public NetworkReport Report { get; private set; }
+        public Uri PausedProxy { get; private set; }
+        private int _originalProxyFlags;
+        public bool Busy { get; private set; }
+        public bool Checking { get; private set; }
+        public string Activity { get; private set; }
+        public string Message { get; private set; }
+        public bool ActionFailed { get; private set; }
+        public bool HasRecords { get { return _records.Count != 0; } }
+        public string Log { get { return String.Join("\r\n\r\n", _records); } }
+
+        public async void RefreshAdapter()
+        {
+            if (Busy || _refreshing)
+            {
+                return;
+            }
+            _refreshing = true;
+            NetworkReport previous = Report;
+            NetworkReport adapter = await Task.Run(() => NetworkDiagnostics.ReadAdapter());
+            _refreshing = false;
+            if (Busy || !ReferenceEquals(Report, previous))
+            {
+                return;
+            }
+            if (previous == null || !adapter.MatchesAdapter(previous))
+            {
+                Report = adapter;
+                Notify();
+            }
+            else if (previous.LinkSpeed != adapter.LinkSpeed)
+            {
+                previous.LinkSpeed = adapter.LinkSpeed;
+                Notify();
+            }
+        }
+
+        public Task<NetworkReport> CheckAsync()
+        {
+            if (_check == null || _check.IsCompleted)
+            {
+                _check = CheckCoreAsync();
+            }
+            return _check;
+        }
+
+        private async Task<NetworkReport> CheckCoreAsync()
+        {
+            if (_repair != null)
+            {
+                await _repair;
+            }
+            Checking = true;
+            BeginOperation("正在检测网络…");
+            try
+            {
+                Uri paused = PausedProxy;
+                int flags = _originalProxyFlags;
+                bool stillPaused = true;
+                Report = await Task.Run(delegate
+                {
+                    NetworkReport report = NetworkDiagnostics.Test(null);
+                    stillPaused = paused == null || CanRestoreProxy(paused, flags);
+                    return report;
+                });
+                if (!stillPaused)
+                {
+                    PausedProxy = null;
+                }
+                string ping = Report.InternetPingAttempts == 0 ? "未完成" : String.Format(
+                    "{0}/{1} 次收到回复 · 丢包 {2:0.#}%", Report.InternetPingReplies,
+                    Report.InternetPingAttempts, Report.PacketLossPercent);
+                if (Report.InternetPingReplies > 0)
+                {
+                    ping += String.Format(" · 平均 {0:0.#} ms", Report.InternetLatencyMs);
+                }
+                AddRecord(Report.Summary + "。\r\n" + String.Format(
+                    "Windows HTTPS：{0}    直连 HTTPS：{1}    本机 DNS：{2}\r\n公网 Ping（{3}）：{4}",
+                    StatusText(Report.WindowsHttps), StatusText(Report.DirectHttps), StatusText(Report.Dns),
+                    NetworkDiagnostics.InternetPingTarget, ping));
+                return Report;
+            }
+            catch (Exception ex)
+            {
+                Fail("网络检测未完成，请重试。", ex);
+                return null;
+            }
+            finally
+            {
+                Checking = false;
+                EndOperation();
+            }
+        }
+
+        public async Task ChangeProxyAsync(Uri proxy, bool restore)
+        {
+            if (Busy)
+            {
+                return;
+            }
+            _repair = ChangeProxyCoreAsync(proxy, restore);
+            if (await _repair)
+            {
+                await CheckAsync();
+            }
+        }
+
+        private async Task<bool> ChangeProxyCoreAsync(Uri proxy, bool restore)
+        {
+            BeginOperation("正在核对 Windows 代理…");
+            try
+            {
+                bool success = false;
+                bool stillPaused = true;
+                int previousFlags = 0;
+                int? original = restore ? (int?)_originalProxyFlags : null;
+                Message = await Task.Run(delegate
+                {
+                    string message = NetworkDiagnostics.ChangeLocalProxy(proxy, original, out success, out previousFlags);
+                    if (restore && !success)
+                    {
+                        stillPaused = CanRestoreProxy(proxy, original.Value);
+                    }
+                    return message;
+                });
+                ActionFailed = !success;
+                AddRecord(Message);
+                if (success)
+                {
+                    PausedProxy = restore ? null : proxy;
+                    _originalProxyFlags = previousFlags;
+                    Report = null;
+                }
+                else if (!stillPaused)
+                {
+                    PausedProxy = null;
+                }
+                return success;
+            }
+            catch (Exception ex)
+            {
+                Fail("无法更新代理设置，请打开 Windows 代理设置。", ex);
+                return false;
+            }
+            finally
+            {
+                EndOperation();
+            }
+        }
+
+        public async Task RepairAsync(bool advanced)
+        {
+            if (Busy)
+            {
+                return;
+            }
+            _repair = RepairCoreAsync(advanced);
+            if (await _repair)
+            {
+                await CheckAsync();
+            }
+        }
+
+        private async Task<bool> RepairCoreAsync(bool advanced)
+        {
+            BeginOperation(advanced ? "正在重置网络协议栈…" : "正在刷新网络缓存…");
+            try
+            {
+                RepairResult result = await Task.Run(() => advanced
+                    ? NetworkDiagnostics.AdvancedRepair() : NetworkDiagnostics.QuickRepair());
+                Report = await Task.Run(() => NetworkDiagnostics.ReadAdapter());
+                ActionFailed = !result.Success;
+                Message = !result.Success ? "部分操作未完成，请查看记录。" :
+                    advanced ? "网络协议栈已重置，请重启后重新检测。" : "网络缓存已刷新。";
+                AddRecord(Message + "\r\n" + String.Join("\r\n", result.Lines) +
+                    (result.RestartRequired ? "\r\n请重启电脑后再次检测网络。" : String.Empty));
+                return result.Success && !advanced;
+            }
+            catch (Exception ex)
+            {
+                Fail("网络修复未完成，请查看记录后重试。", ex);
+                return false;
+            }
+            finally
+            {
+                EndOperation();
+            }
+        }
+
+        private void BeginOperation(string activity)
+        {
+            Busy = true;
+            Activity = activity;
+            Message = null;
+            ActionFailed = false;
+            Notify();
+        }
+
+        private void EndOperation()
+        {
+            Busy = false;
+            Activity = null;
+            Notify();
+        }
+
+        private void Fail(string message, Exception ex)
+        {
+            ActionFailed = true;
+            Message = message;
+            AddRecord(message);
+            FileLogger.Write(message + " " + ex);
+        }
+
+        private static bool CanRestoreProxy(Uri proxy, int flags)
+        {
+            try { return NetworkDiagnostics.CanRestoreLocalProxy(proxy, flags); }
+            catch (Exception ex)
+            {
+                FileLogger.Write("读取暂停的代理设置失败: " + ex);
+                return true;
+            }
+        }
+
+        private void AddRecord(string text)
+        {
+            if (_records.Count == 20)
+            {
+                _records.Dequeue();
+            }
+            _records.Enqueue(String.Format("[{0:HH:mm:ss}] {1}", DateTime.Now, text));
+        }
+
+        private void Notify()
+        {
+            if (Changed != null)
+            {
+                Changed();
+            }
+        }
+
+        public static string StatusText(NetworkProbeStatus status)
+        {
+            switch (status)
+            {
+                case NetworkProbeStatus.Passed: return "通过";
+                case NetworkProbeStatus.Failed: return "未通过";
+                case NetworkProbeStatus.TimedOut: return "超时";
+                default: return "未检测";
+            }
+        }
+    }
+
     internal sealed class NetworkPage : UserControl
     {
+        private readonly NetworkSession _session;
         private readonly Label _adapterValue;
         private readonly Label _ipValue;
         private readonly Label _gatewayValue;
+        private readonly Label _checkedAt;
+        private readonly Label _proxyValue;
+        private readonly Label _summary;
+        private readonly Label _windowsValue;
+        private readonly Label _directValue;
         private readonly Label _dnsValue;
         private readonly Label _latencyValue;
         private readonly Label _lossValue;
         private readonly Label _jitterValue;
         private readonly Label _gatewayLatencyValue;
-        private readonly Label _linkValue;
-        private readonly Label _summary;
         private readonly Button _testButton;
         private readonly Button _quickRepairButton;
         private readonly Button _advancedRepairButton;
+        private readonly Button _proxySettingsButton;
+        private readonly Button _proxyRepairButton;
+        private readonly Button _copyButton;
         private readonly ProgressBar _progress;
         private readonly RichTextBox _repairLog;
-        private readonly Label _proxyValue;
-        private readonly Button _proxyRepairButton;
-        private Uri _pausedProxy;
-        private int _originalProxyFlags;
-        private NetworkReport _report;
-        private bool _busy;
+        private readonly ToolTip _tips = new ToolTip();
+        private string _shownLog;
 
-        public NetworkPage()
+        public NetworkPage(NetworkSession session)
         {
+            _session = session;
             BackColor = Palette.Canvas;
-
+            AutoScroll = true;
             TableLayoutPanel root = new TableLayoutPanel();
-            root.Dock = DockStyle.Fill;
+            root.Dock = DockStyle.Top;
+            root.MinimumSize = new Size(0, 552);
             root.ColumnCount = 1;
-            root.RowCount = 5;
+            root.RowCount = 6;
             root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 66F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 148F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 104F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 130F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 91F));
+            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 84F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
+            ClientSizeChanged += delegate { root.Height = Math.Max(ClientSize.Height, root.MinimumSize.Height); };
+            root.Height = Math.Max(ClientSize.Height, root.MinimumSize.Height);
 
-            root.Controls.Add(
-                Ui.BuildPageHeader(
-                    "网络修复",
-                    "区分 Windows 代理、直连和域名解析问题，再选择对应修复。",
-                    null,
-                    null),
-                0,
-                0);
+            root.Controls.Add(Ui.BuildPageHeader(
+                "网络修复", "查看 HTTPS、DNS 和 Ping 的检测结果，再选择对应修复。",
+                "开始网络检测", async delegate { await _session.CheckAsync(); }, out _testButton), 0, 0);
 
-            RoundedPanel adapterCard = new RoundedPanel();
-            adapterCard.Dock = DockStyle.Fill;
-            adapterCard.Margin = new Padding(0, 0, 0, 12);
-            adapterCard.Padding = new Padding(18, 12, 18, 10);
+            RoundedPanel overview = new RoundedPanel();
+            overview.Dock = DockStyle.Fill;
+            overview.Margin = new Padding(0, 0, 0, 12);
+            overview.Padding = new Padding(16, 9, 16, 8);
+            TableLayoutPanel overviewGrid = new TableLayoutPanel();
+            overviewGrid.Dock = DockStyle.Fill;
+            overviewGrid.BackColor = Palette.Card;
+            overviewGrid.ColumnCount = 2;
+            overviewGrid.RowCount = 4;
+            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55F));
+            overviewGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 23F));
+            overviewGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 11F));
+            _summary = AddOverviewValue(overviewGrid, 0, 0, Palette.Metric15, ContentAlignment.MiddleLeft);
+            _checkedAt = AddOverviewValue(overviewGrid, 1, 0, Palette.Small, ContentAlignment.MiddleRight);
+            _adapterValue = AddOverviewValue(overviewGrid, 0, 1, Palette.BodyBold, ContentAlignment.MiddleLeft);
+            _proxyValue = AddOverviewValue(overviewGrid, 1, 1, Palette.Small, ContentAlignment.MiddleRight);
+            _ipValue = AddOverviewValue(overviewGrid, 0, 2, Palette.Small, ContentAlignment.MiddleLeft);
+            _gatewayValue = AddOverviewValue(overviewGrid, 1, 2, Palette.Small, ContentAlignment.MiddleRight);
+            _progress = new ProgressBar();
+            _progress.Style = ProgressBarStyle.Marquee;
+            _progress.MarqueeAnimationSpeed = 30;
+            _progress.Dock = DockStyle.Fill;
+            _progress.Margin = new Padding(0, 5, 0, 0);
+            overviewGrid.Controls.Add(_progress, 0, 3);
+            overviewGrid.SetColumnSpan(_progress, 2);
+            overview.Controls.Add(overviewGrid);
+            root.Controls.Add(overview, 0, 1);
 
-            TableLayoutPanel adapterLayout = new TableLayoutPanel();
-            adapterLayout.Dock = DockStyle.Fill;
-            adapterLayout.ColumnCount = 2;
-            adapterLayout.RowCount = 3;
-            adapterLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55F));
-            adapterLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45F));
-            adapterLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 58F));
-            adapterLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 42F));
-            adapterLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42F));
-
-            _adapterValue = Ui.Label(
-                "正在读取网络…",
-                Palette.Metric15,
-                Palette.Ink,
-                ContentAlignment.MiddleLeft);
-            _adapterValue.Dock = DockStyle.Fill;
-
-            _summary = Ui.Label(
-                "尚未检测",
-                Palette.BodyBold,
-                Palette.Muted,
-                ContentAlignment.MiddleLeft);
-            _summary.Dock = DockStyle.Fill;
-
-            _ipValue = Ui.Label(
-                "本机地址：—",
-                Palette.Small,
-                Palette.Muted,
-                ContentAlignment.MiddleLeft);
-            _ipValue.Dock = DockStyle.Fill;
-
-            _gatewayValue = Ui.Label(
-                "网关：—",
-                Palette.Small,
-                Palette.Muted,
-                ContentAlignment.MiddleLeft);
-            _gatewayValue.Dock = DockStyle.Fill;
-
-            adapterLayout.Controls.Add(_adapterValue, 0, 0);
-            adapterLayout.Controls.Add(_summary, 1, 0);
-            adapterLayout.Controls.Add(_ipValue, 0, 1);
-            adapterLayout.Controls.Add(_gatewayValue, 1, 1);
-
-            FlowLayoutPanel proxyActions = new FlowLayoutPanel();
-            proxyActions.Dock = DockStyle.Fill;
-            proxyActions.WrapContents = false;
-            _proxyValue = Ui.Label("代理状态：待检测", Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
-            _proxyValue.AutoSize = true;
-            _proxyValue.Margin = new Padding(0, 11, 12, 0);
-            Button proxySettings = Ui.CreateButton("Windows 代理设置", false);
-            proxySettings.AutoSize = true;
-            proxySettings.Click += delegate
+            TableLayoutPanel paths = new TableLayoutPanel();
+            paths.Dock = DockStyle.Fill;
+            paths.Margin = new Padding(0, 0, 0, 12);
+            paths.ColumnCount = 3;
+            paths.RowCount = 1;
+            paths.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            for (int i = 0; i < paths.ColumnCount; i++)
             {
-                try { Process.Start("ms-settings:network-proxy"); }
-                catch { _summary.Text = "请从 Windows 设置打开「网络和 Internet → 代理」。"; }
-            };
-            _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
-            _proxyRepairButton.AutoSize = true;
-            _proxyRepairButton.Visible = false;
-            _proxyRepairButton.Click += delegate { ChangeProxy(); };
-            proxyActions.Controls.Add(_proxyValue);
-            proxyActions.Controls.Add(proxySettings);
-            proxyActions.Controls.Add(_proxyRepairButton);
-            adapterLayout.Controls.Add(proxyActions, 0, 2);
-            adapterLayout.SetColumnSpan(proxyActions, 2);
-            adapterCard.Controls.Add(adapterLayout);
-            root.Controls.Add(adapterCard, 0, 1);
+                paths.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F / paths.ColumnCount));
+            }
+            _windowsValue = Ui.BuildStatCard(paths, 0, "Windows HTTPS", "待检测", Palette.Muted);
+            _directValue = Ui.BuildStatCard(paths, 1, "直连 HTTPS", "待检测", Palette.Muted);
+            _dnsValue = Ui.BuildStatCard(paths, 2, "本机 DNS", "待检测", Palette.Muted);
+            _tips.SetToolTip(_windowsValue, "使用 Windows 的代理配置测试 HTTPS。");
+            _tips.SetToolTip(_directValue, "单独测试 HTTPS 直连。");
+            root.Controls.Add(paths, 0, 2);
 
             RoundedPanel metrics = new RoundedPanel();
             metrics.Dock = DockStyle.Fill;
             metrics.Margin = new Padding(0, 0, 0, 12);
-            metrics.Padding = new Padding(16, 10, 16, 10);
+            metrics.Padding = new Padding(16, 8, 16, 8);
             TableLayoutPanel metricsLayout = new TableLayoutPanel();
             metricsLayout.Dock = DockStyle.Fill;
-            metricsLayout.ColumnCount = 6;
+            metricsLayout.BackColor = Palette.Card;
+            metricsLayout.ColumnCount = 4;
             metricsLayout.RowCount = 1;
             metricsLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < metricsLayout.ColumnCount; i++)
             {
-                metricsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.666F));
+                metricsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25F));
             }
-            _latencyValue = AddMetric(metricsLayout, 0, 0, "公网 Ping", "—");
-            _lossValue = AddMetric(metricsLayout, 1, 0, "Ping 丢包", "—");
-            _jitterValue = AddMetric(metricsLayout, 2, 0, "抖动", "—");
-            _dnsValue = AddMetric(metricsLayout, 3, 0, "本机 DNS", "—");
-            _gatewayLatencyValue = AddMetric(metricsLayout, 4, 0, "网关延迟", "—");
-            _linkValue = AddMetric(metricsLayout, 5, 0, "链路速度", "—");
+            _latencyValue = AddMetric(metricsLayout, 0, "公网 Ping");
+            _lossValue = AddMetric(metricsLayout, 1, "Ping 丢包");
+            _jitterValue = AddMetric(metricsLayout, 2, "延迟抖动");
+            _gatewayLatencyValue = AddMetric(metricsLayout, 3, "网关延迟");
+            _tips.SetToolTip(_latencyValue, "Ping 目标：" + NetworkDiagnostics.InternetPingTarget +
+                "。部分网络会屏蔽 Ping。");
             metrics.Controls.Add(metricsLayout);
-            root.Controls.Add(metrics, 0, 2);
+            root.Controls.Add(metrics, 0, 3);
 
             RoundedPanel logCard = new RoundedPanel();
             logCard.Dock = DockStyle.Fill;
             logCard.Margin = new Padding(0, 0, 0, 12);
-            logCard.Padding = new Padding(14, 10, 14, 10);
+            logCard.Padding = new Padding(16, 10, 16, 10);
 
-            TableLayoutPanel logLayout = new TableLayoutPanel();
-            logLayout.Dock = DockStyle.Fill;
-            logLayout.ColumnCount = 1;
-            logLayout.RowCount = 2;
-            logLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
-            logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-
-            Label logTitle = Ui.Label(
-                "诊断与修复记录",
-                Palette.BodyBold,
-                Palette.Ink,
-                ContentAlignment.MiddleLeft);
+            Panel logHeader = new Panel();
+            logHeader.Dock = DockStyle.Top;
+            logHeader.Height = 34;
+            logHeader.BackColor = Palette.Card;
+            Label logTitle = Ui.Label("诊断与修复记录", Palette.BodyBold, Palette.Ink, ContentAlignment.MiddleLeft);
             logTitle.Dock = DockStyle.Fill;
-            logLayout.Controls.Add(logTitle, 0, 0);
+            logHeader.Controls.Add(logTitle);
+            _copyButton = Ui.CreateButton("复制记录", false);
+            _copyButton.Dock = DockStyle.Right;
+            _copyButton.Width = 88;
+            _copyButton.Click += delegate { CopyLog(); };
+            logHeader.Controls.Add(_copyButton);
 
             _repairLog = new RichTextBox();
             _repairLog.Dock = DockStyle.Fill;
@@ -3870,145 +4119,113 @@ namespace PcManagerLite
             _repairLog.BackColor = Palette.Card;
             _repairLog.ForeColor = Palette.Ink;
             _repairLog.Font = Palette.Body;
+            _repairLog.AccessibleName = "诊断与修复记录";
             _repairLog.HandleCreated += delegate
             {
                 NativeSystem.ApplyControlTheme(_repairLog.Handle, Palette.IsDark, false);
             };
-            _repairLog.Text =
-                "先检测网络。代理客户端退出后，如果本机代理端口已关闭且直连可用，可以暂停手动代理。\r\n" +
-                "快速修复刷新 DNS 和 ARP 缓存。高级重置适用于协议栈故障，执行后需要重启。";
-            logLayout.Controls.Add(_repairLog, 0, 1);
-            logCard.Controls.Add(logLayout);
-            root.Controls.Add(logCard, 0, 3);
+            logCard.Controls.Add(_repairLog);
+            logCard.Controls.Add(logHeader);
+            root.Controls.Add(logCard, 0, 4);
 
-            Panel actions = new Panel();
+            FlowLayoutPanel actions = new FlowLayoutPanel();
             actions.Dock = DockStyle.Fill;
-            root.Controls.Add(actions, 0, 4);
-
-            _progress = new ProgressBar();
-            _progress.Style = ProgressBarStyle.Marquee;
-            _progress.Width = 150;
-            _progress.Height = 6;
-            _progress.Location = new Point(0, 20);
-            _progress.Visible = false;
-            actions.Controls.Add(_progress);
-
-            FlowLayoutPanel buttons = new FlowLayoutPanel();
-            buttons.Dock = DockStyle.Right;
-            buttons.Width = 430;
-            buttons.FlowDirection = FlowDirection.RightToLeft;
-            buttons.WrapContents = false;
+            actions.Margin = new Padding(0);
+            actions.Padding = new Padding(0, 0, 0, 8);
+            actions.AutoSize = true;
+            _proxySettingsButton = Ui.CreateButton("Windows 代理设置", false);
+            _proxySettingsButton.AutoSize = true;
+            _proxySettingsButton.Margin = new Padding(0);
+            _proxySettingsButton.Click += delegate
+            {
+                try { Process.Start("ms-settings:network-proxy"); }
+                catch { _summary.Text = "请从 Windows 设置打开「网络和 Internet → 代理」。"; }
+            };
+            _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
+            _proxyRepairButton.AutoSize = true;
+            _proxyRepairButton.Click += async delegate { await ChangeProxyAsync(); };
+            actions.Controls.Add(_proxySettingsButton);
+            actions.Controls.Add(_proxyRepairButton);
 
             _advancedRepairButton = Ui.CreateButton("高级网络重置", false);
-            _advancedRepairButton.Width = 112;
-            _advancedRepairButton.Click += delegate { AdvancedRepair(); };
-
+            _advancedRepairButton.Width = 116;
+            _advancedRepairButton.Click += async delegate { await AdvancedRepairAsync(); };
             _quickRepairButton = Ui.CreateButton("快速修复", false);
             _quickRepairButton.Width = 96;
-            _quickRepairButton.Click += delegate { QuickRepair(); };
+            _quickRepairButton.Click += async delegate { await _session.RepairAsync(false); };
+            actions.Controls.Add(_quickRepairButton);
+            actions.Controls.Add(_advancedRepairButton);
+            root.Controls.Add(actions, 0, 5);
 
-            _testButton = Ui.CreateButton("开始网络检测", true);
-            _testButton.Width = 126;
-            _testButton.Click += delegate { Test(); };
-
-            buttons.Controls.Add(_advancedRepairButton);
-            buttons.Controls.Add(_quickRepairButton);
-            buttons.Controls.Add(_testButton);
-            actions.Controls.Add(buttons);
-            actions.Resize += delegate
-            {
-                buttons.Left = actions.ClientSize.Width - buttons.Width;
-            };
-
-            Load += delegate { RefreshAdapter(); };
+            _session.Changed += Render;
+            Disposed += delegate { _session.Changed -= Render; _tips.Dispose(); };
+            Render();
         }
 
-        public void RefreshAdapter()
+        private void Render()
         {
-            _report = NetworkDiagnostics.ReadAdapter();
-            ApplyReport(_report);
-        }
+            NetworkReport report = _session.Report;
+            bool busy = _session.Busy;
+            bool tested = report != null && report.Tested;
+            _summary.Text = _session.Activity ?? _session.Message ??
+                (report == null ? "正在读取网络…" : report.Summary);
+            _summary.ForeColor = busy ? Palette.AccentDark :
+                _session.Message != null ? (_session.ActionFailed ? Palette.Warning : Palette.Success) :
+                report == null ? Palette.Muted : !report.Available ? Palette.Danger :
+                !tested ? Palette.Ink : report.HttpsReachable ? Palette.Success : Palette.Warning;
+            _checkedAt.Text = tested ? String.Format("上次检测 {0:HH:mm:ss} · {1:0.0} 秒",
+                report.CheckedAt, report.Duration.TotalSeconds) : String.Empty;
+            _adapterValue.Text = report != null && report.Available
+                ? report.AdapterName + " · " + report.LinkSpeed : "网卡：—";
+            _ipValue.Text = "本机地址：" + (report == null ? "—" : report.LocalAddress);
+            _gatewayValue.Text = "默认网关：" + (report == null ? "—" : report.Gateway);
+            _proxyValue.Text = _session.PausedProxy != null ? "手动代理已暂停" :
+                report != null && report.StaleLocalProxy != null ? "本机代理端口无响应" : String.Empty;
 
-        public void ApplyReport(NetworkReport report)
-        {
-            if (report == null)
+            ShowProbe(_windowsValue, report == null ? NetworkProbeStatus.NotRun : report.WindowsHttps, tested);
+            ShowProbe(_directValue, report == null ? NetworkProbeStatus.NotRun : report.DirectHttps, tested);
+            ShowProbe(_dnsValue, report == null ? NetworkProbeStatus.NotRun : report.Dns, tested);
+            _tips.SetToolTip(_dnsValue, report != null && report.Available
+                ? "网卡配置的 DNS：" + report.DnsServers : String.Empty);
+
+            _latencyValue.Text = !tested || report.InternetPingAttempts == 0 ? "—" :
+                report.InternetPingReplies == 0 ? "无回复" : FormatPing(report.InternetLatencyMs);
+            _lossValue.Text = tested && report.InternetPingAttempts > 0
+                ? report.PacketLossPercent.ToString("0.#") + "%" : "—";
+            _jitterValue.Text = tested && report.InternetPingReplies > 1 ? FormatPing(report.JitterMs) : "—";
+            _gatewayLatencyValue.Text = !tested ? "—" :
+                report.Gateway == "-" ? "无网关" :
+                report.GatewayPingAttempts == 0 ? "未完成" :
+                report.GatewayPingReplies > 0 ? FormatPing(report.GatewayLatencyMs) : "无回复";
+
+            _testButton.Text = _session.Checking ? "检测中…" :
+                tested ? "重新检测" : "开始网络检测";
+            _testButton.Enabled = _quickRepairButton.Enabled = _advancedRepairButton.Enabled = !busy;
+            _proxySettingsButton.Enabled = _proxyRepairButton.Enabled = !busy;
+            _proxyRepairButton.Text = _session.PausedProxy != null ? "恢复原代理" : "暂停失效代理";
+            _proxyRepairButton.Visible = _session.PausedProxy != null ||
+                (report != null && report.StaleLocalProxy != null);
+            _progress.Visible = busy;
+            _copyButton.Enabled = _session.HasRecords;
+            string log = _session.HasRecords ? _session.Log :
+                "检测完成后可复制结果。公网 Ping 使用 " + NetworkDiagnostics.InternetPingTarget +
+                "，部分网络会屏蔽 Ping。";
+            if (_shownLog != log)
             {
-                return;
+                _shownLog = log;
+                _copyButton.Text = "复制记录";
+                _repairLog.Text = log;
+                _repairLog.SelectionStart = _repairLog.TextLength;
+                _repairLog.ScrollToCaret();
             }
-            _report = report;
-            _adapterValue.Text = report.Available
-                ? report.AdapterName + " · " + report.LinkSpeed
-                : "未检测到可用网络";
-            _adapterValue.ForeColor = report.Available ? Palette.Ink : Palette.Danger;
-            _ipValue.Text = "本机地址：" + report.LocalAddress;
-            _gatewayValue.Text = "网关：" + report.Gateway;
-            _summary.Text = report.Summary;
-            _linkValue.Text = report.LinkSpeed;
-            _proxyValue.Text = "代理状态：" + report.ProxyStatus;
-            _proxyRepairButton.Text = _pausedProxy == null ? "暂停失效代理" : "恢复原代理";
-            _proxyRepairButton.Visible = _pausedProxy != null || report.StaleLocalProxy != null;
-            if (!report.Tested)
-            {
-                _summary.ForeColor = report.Available ? Palette.AccentDark : Palette.Danger;
-                _latencyValue.Text = "待检测";
-                _lossValue.Text = "待检测";
-                _jitterValue.Text = "待检测";
-                _dnsValue.Text = "待检测";
-                _gatewayLatencyValue.Text = "待检测";
-                _dnsValue.ForeColor = Palette.Muted;
-                return;
-            }
-            _summary.ForeColor =
-                report.HttpsReachable
-                    ? Palette.Success
-                    : report.Available ? Palette.Warning : Palette.Danger;
-            _latencyValue.Text = Format.Milliseconds(report.InternetLatencyMs);
-            _lossValue.Text = report.PacketLossPercent.ToString("0.#") + " %";
-            _dnsValue.Text = report.DnsResolved ? "正常" : "异常";
-            _dnsValue.ForeColor = report.DnsResolved ? Palette.Success :
-                report.HttpsReachable ? Palette.Muted : Palette.Warning;
-            _jitterValue.Text = Format.Milliseconds(report.JitterMs);
-            _gatewayLatencyValue.Text = Format.Milliseconds(report.GatewayLatencyMs);
         }
 
-        private void Test()
+        private async Task ChangeProxyAsync()
         {
-            if (_busy)
-            {
-                return;
-            }
-            _busy = true;
-            SetBusy(true, "正在检测网络…");
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                NetworkReport report = NetworkDiagnostics.Test(delegate(string text)
-                {
-                    SafeBeginInvoke(delegate
-                    {
-                        _summary.Text = text;
-                    });
-                });
-                SafeBeginInvoke(delegate
-                {
-                    _busy = false;
-                    SetBusy(false, null);
-                    ApplyReport(report);
-                    _repairLog.AppendText(
-                        String.Format(
-                            "\r\n\r\n[{0:HH:mm:ss}] {1}。公网 Ping（223.5.5.5）：{2}，丢包 {3:0.#}%。",
-                            DateTime.Now,
-                            report.Summary,
-                            Format.Milliseconds(report.InternetLatencyMs),
-                            report.PacketLossPercent));
-                });
-            });
-        }
-
-        private void ChangeProxy()
-        {
-            bool restore = _pausedProxy != null;
-            Uri proxy = restore ? _pausedProxy : _report == null ? null : _report.StaleLocalProxy;
-            if (_busy || proxy == null ||
+            bool restore = _session.PausedProxy != null;
+            Uri proxy = restore ? _session.PausedProxy :
+                _session.Report == null ? null : _session.Report.StaleLocalProxy;
+            if (_session.Busy || proxy == null ||
                 MessageBox.Show(this,
                     (restore ? "重新启用手动代理 " : "暂停失效的手动代理 ") + proxy.Authority + "？\n" +
                     "代理地址会保留，也可以从 Windows 代理设置启用。",
@@ -4017,155 +4234,69 @@ namespace PcManagerLite
             {
                 return;
             }
-            _busy = true;
-            SetBusy(true, "正在核对代理状态…");
-            int? restoreFlags = restore ? (int?)_originalProxyFlags : null;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                bool success = false;
-                int previousFlags = 0;
-                string message;
-                try { message = NetworkDiagnostics.ChangeLocalProxy(proxy, restoreFlags, out success, out previousFlags); }
-                catch (Exception ex)
-                {
-                    FileLogger.Write("修改 Windows 手动代理失败: " + ex.GetType().Name);
-                    message = "无法更新代理设置，请从 Windows 代理设置处理。";
-                }
-                SafeBeginInvoke(delegate
-                {
-                    _busy = false;
-                    SetBusy(false, null);
-                    _repairLog.AppendText("\r\n\r\n" + message);
-                    if (success)
-                    {
-                        _pausedProxy = restore ? null : proxy;
-                        _originalProxyFlags = previousFlags;
-                        Test();
-                    }
-                    else
-                    {
-                        _summary.Text = message;
-                        _summary.ForeColor = Palette.Warning;
-                    }
-                });
-            });
+            await _session.ChangeProxyAsync(proxy, restore);
         }
 
-        private void QuickRepair()
+        private async Task AdvancedRepairAsync()
         {
-            if (_busy)
-            {
-                return;
-            }
-            RunRepair(false);
-        }
-
-        private void AdvancedRepair()
-        {
-            if (_busy)
-            {
-                return;
-            }
-            if (MessageBox.Show(this, "重置会影响自定义 TCP/IP 配置，执行后需要重启。继续吗？",
+            if (!_session.Busy && MessageBox.Show(this,
+                "重置会影响自定义 TCP/IP 配置，执行后需要重启。继续吗？",
                 "高级网络重置", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) == DialogResult.OK)
             {
-                RunRepair(true);
+                await _session.RepairAsync(true);
             }
         }
 
-        private void RunRepair(bool advanced)
-        {
-            _busy = true;
-            SetBusy(true, advanced ? "正在重置网络协议栈…" : "正在刷新网络缓存…");
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                RepairResult result = advanced
-                    ? NetworkDiagnostics.AdvancedRepair()
-                    : NetworkDiagnostics.QuickRepair();
-                SafeBeginInvoke(delegate
-                {
-                    _busy = false;
-                    SetBusy(false, null);
-                    StringBuilder text = new StringBuilder();
-                    text.AppendFormat(
-                        "\r\n\r\n[{0:HH:mm:ss}] {1}\r\n",
-                        DateTime.Now,
-                        advanced ? "高级网络修复" : "快速网络修复");
-                    foreach (string line in result.Lines)
-                    {
-                        text.AppendLine(line);
-                    }
-                    if (result.RestartRequired)
-                    {
-                        text.AppendLine("请重启电脑后再次检测网络。");
-                    }
-                    _repairLog.AppendText(text.ToString());
-                    _summary.Text = !result.Success ? "部分操作未完成，请查看记录。" :
-                        advanced ? "网络协议栈已重置，请重启后重新检测。" : "缓存已刷新，建议重新检测。";
-                    _summary.ForeColor = result.Success ? Palette.Success : Palette.Warning;
-                });
-            });
-        }
-
-        private void SetBusy(bool busy, string text)
-        {
-            _testButton.Enabled = !busy;
-            _quickRepairButton.Enabled = !busy;
-            _advancedRepairButton.Enabled = !busy;
-            _proxyRepairButton.Enabled = !busy;
-            _progress.Visible = busy;
-            if (!String.IsNullOrWhiteSpace(text))
-            {
-                _summary.Text = text;
-                _summary.ForeColor = Palette.AccentDark;
-            }
-        }
-
-        private Label AddMetric(
-            TableLayoutPanel parent,
-            int column,
-            int row,
-            string title,
-            string value)
-        {
-            Panel panel = new Panel();
-            panel.Dock = DockStyle.Fill;
-            panel.Margin = new Padding(4);
-
-            Label caption = Ui.Label(
-                title,
-                Palette.Small,
-                Palette.Muted,
-                ContentAlignment.TopLeft);
-            caption.AutoSize = true;
-            caption.Location = new Point(0, 0);
-            panel.Controls.Add(caption);
-
-            Label valueLabel = Ui.Label(
-                value,
-                Palette.BodyBold,
-                Palette.Ink,
-                ContentAlignment.BottomLeft);
-            valueLabel.Dock = DockStyle.Bottom;
-            valueLabel.Height = 24;
-            panel.Controls.Add(valueLabel);
-            parent.Controls.Add(panel, column, row);
-            return valueLabel;
-        }
-
-        private void SafeBeginInvoke(Action action)
+        private void CopyLog()
         {
             try
             {
-                if (!IsDisposed && IsHandleCreated)
-                {
-                    BeginInvoke(action);
-                }
+                Clipboard.SetText(_session.Log);
+                _copyButton.Text = "已复制";
             }
-            catch
+            catch (System.Runtime.InteropServices.ExternalException)
             {
+                _copyButton.Text = "重试复制";
             }
+        }
+
+        private static string FormatPing(double value)
+        {
+            return value.ToString("0.#") + " ms";
+        }
+
+        private static void ShowProbe(Label label, NetworkProbeStatus status, bool tested)
+        {
+            label.Text = tested ? NetworkSession.StatusText(status) : "待检测";
+            label.ForeColor = status == NetworkProbeStatus.Passed ? Palette.Success :
+                status == NetworkProbeStatus.NotRun ? Palette.Muted : Palette.Warning;
+        }
+
+        private static Label AddOverviewValue(
+            TableLayoutPanel parent, int column, int row, Font font, ContentAlignment alignment)
+        {
+            Label label = Ui.Label(String.Empty, font, Palette.Muted, alignment);
+            label.Dock = DockStyle.Fill;
+            label.Margin = new Padding(0, 0, 6, 0);
+            parent.Controls.Add(label, column, row);
+            return label;
+        }
+
+        private static Label AddMetric(TableLayoutPanel parent, int column, string title)
+        {
+            Panel panel = new Panel();
+            panel.Dock = DockStyle.Fill;
+            panel.Margin = new Padding(0, 4, 8, 4);
+            Label caption = Ui.Label(title, Palette.Small, Palette.Muted, ContentAlignment.TopLeft);
+            caption.Dock = DockStyle.Top;
+            caption.Height = 20;
+            Label value = Ui.Label("—", Palette.BodyBold, Palette.Ink, ContentAlignment.MiddleLeft);
+            value.Dock = DockStyle.Fill;
+            panel.Controls.Add(value);
+            panel.Controls.Add(caption);
+            parent.Controls.Add(panel, column, 0);
+            return value;
         }
     }
 
