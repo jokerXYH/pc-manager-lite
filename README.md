@@ -6,7 +6,7 @@
 
 官网下载页：[jokerx.top · 软件管理](https://jokerx.top/projects/software/index.html)
 
-当前版本：`2.8.0`
+当前版本：`2.9.0`
 
 ## 截图
 
@@ -32,7 +32,7 @@
 - **系统信息**：处理器、显卡、内存条、磁盘、系统版本和开机时长的一屏概览。
 - **游戏加速**：识别 Steam 游戏和前台全屏游戏，选择性关闭后台程序，优化 Game Mode、Game DVR 和电源计划，并可单独清理 DirectX/显卡着色器缓存。
 - **帧时间诊断**：调用本机已安装的 Intel PresentMon，统计平均 FPS、1% Low、平均帧时与卡顿次数。
-- **网络修复**：分别检查 Windows 代理路径、HTTPS 直连、DNS 和 Ping。直连可用且本机手动代理端口已关闭时，可确认暂停并在当前窗口恢复。支持缓存刷新与 Winsock/TCP-IP 重置。
+- **网络修复**：一个「修复网络」按钮，自动检查网卡、服务、Wi-Fi、稳定性、IP、网关、DNS、上网等 12 项；同名多 AP 会逐个验证并避开能连上但上不了网的坏热点；代理和 VPN 只报告，不自动改动。详见 [docs/network-repair.md](docs/network-repair.md)。
 - **启动项管理**：扫描注册表 Run、启动文件夹和第三方自动服务，可禁用并恢复，支持关键字过滤。
 - **恢复中心**：恢复本工具修改、创建 Windows 还原点、打开系统还原和操作日志。
 
@@ -104,6 +104,9 @@ dist\pc-manager-lite.exe
 
 - `src/ManagerUi.cs`：WinForms 界面、页面导航、交互。
 - `src/ManagerServices.cs`：清理、游戏识别、PresentMon、网络、启动项和恢复服务。
+- `src/WifiRepair.cs`：Wi-Fi 配置、DHCP/HTTPS 验收、稳定性分析与网卡兼容优化。
+- `src/WifiAccessPointRepair.cs`：同名多 AP 的 BSSID 定向连接、验收与坏热点拉黑。
+- `src/NetworkDoctor.cs`：12 项网络诊断、自动修复计划和一键修复编排。
 - `src/app.manifest`：管理员权限和 DPI 声明。
 
 ## 本地数据

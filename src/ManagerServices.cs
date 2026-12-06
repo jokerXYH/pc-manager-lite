@@ -35,6 +35,11 @@ namespace PcManagerLite
             get { return Path.Combine(DataDirectory, "settings-backup.txt"); }
         }
 
+        public static string WifiAdapterBackupFile
+        {
+            get { return Path.Combine(DataDirectory, "wifi-adapter-backup.json"); }
+        }
+
         public static string LogFile
         {
             get { return Path.Combine(DataDirectory, "manager.log"); }
@@ -1497,7 +1502,7 @@ namespace PcManagerLite
         public readonly List<string> Lines = new List<string>();
     }
 
-    internal static class NetworkDiagnostics
+    internal static partial class NetworkDiagnostics
     {
         private static readonly Uri[] HttpsTargets =
         {

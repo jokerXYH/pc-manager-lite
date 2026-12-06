@@ -3713,6 +3713,7 @@ namespace PcManagerLite
         private readonly Label _summary;
         private readonly Button _testButton;
         private readonly Button _quickRepairButton;
+        private readonly Button _wifiCompatButton;
         private readonly Button _advancedRepairButton;
         private readonly ProgressBar _progress;
         private readonly RichTextBox _repairLog;
@@ -3721,6 +3722,8 @@ namespace PcManagerLite
         private Uri _pausedProxy;
         private int _originalProxyFlags;
         private NetworkReport _report;
+        private NetworkDoctorReport _lastDoctor;
+        private NetworkRepairSession _lastSession;
         private bool _busy;
 
         public NetworkPage()
@@ -3742,9 +3745,9 @@ namespace PcManagerLite
             root.Controls.Add(
                 Ui.BuildPageHeader(
                     "网络修复",
-                    "区分 Windows 代理、直连和域名解析问题，再选择对应修复。",
-                    "Wi-Fi 一键修复",
-                    delegate { OpenWifiRepair(); }),
+                    "点一次，自动检查并修复 Wi-Fi、IP、DNS 等常见断网问题。",
+                    null,
+                    null),
                 0,
                 0);
 
@@ -3799,23 +3802,14 @@ namespace PcManagerLite
             FlowLayoutPanel proxyActions = new FlowLayoutPanel();
             proxyActions.Dock = DockStyle.Fill;
             proxyActions.WrapContents = false;
-            _proxyValue = Ui.Label("代理状态：待检测", Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
+            _proxyValue = Ui.Label("代理和 VPN 只报告，不自动改动。", Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
             _proxyValue.AutoSize = true;
             _proxyValue.Margin = new Padding(0, 11, 12, 0);
-            Button proxySettings = Ui.CreateButton("Windows 代理设置", false);
-            proxySettings.AutoSize = true;
-            proxySettings.Click += delegate
-            {
-                try { Process.Start("ms-settings:network-proxy"); }
-                catch { _summary.Text = "请从 Windows 设置打开「网络和 Internet → 代理」。"; }
-            };
             _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
             _proxyRepairButton.AutoSize = true;
             _proxyRepairButton.Visible = false;
             _proxyRepairButton.Click += delegate { ChangeProxy(); };
             proxyActions.Controls.Add(_proxyValue);
-            proxyActions.Controls.Add(proxySettings);
-            proxyActions.Controls.Add(_proxyRepairButton);
             adapterLayout.Controls.Add(proxyActions, 0, 2);
             adapterLayout.SetColumnSpan(proxyActions, 2);
             adapterCard.Controls.Add(adapterLayout);
@@ -3834,12 +3828,12 @@ namespace PcManagerLite
             {
                 metricsLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16.666F));
             }
-            _latencyValue = AddMetric(metricsLayout, 0, 0, "公网 Ping", "—");
-            _lossValue = AddMetric(metricsLayout, 1, 0, "Ping 丢包", "—");
-            _jitterValue = AddMetric(metricsLayout, 2, 0, "抖动", "—");
-            _dnsValue = AddMetric(metricsLayout, 3, 0, "本机 DNS", "—");
-            _gatewayLatencyValue = AddMetric(metricsLayout, 4, 0, "网关延迟", "—");
-            _linkValue = AddMetric(metricsLayout, 5, 0, "链路速度", "—");
+            _latencyValue = AddMetric(metricsLayout, 0, 0, "上网延迟", "—");
+            _lossValue = AddMetric(metricsLayout, 1, 0, "需处理", "—");
+            _jitterValue = AddMetric(metricsLayout, 2, 0, "Wi-Fi 信号", "—");
+            _dnsValue = AddMetric(metricsLayout, 3, 0, "DNS", "—");
+            _gatewayLatencyValue = AddMetric(metricsLayout, 4, 0, "网关", "—");
+            _linkValue = AddMetric(metricsLayout, 5, 0, "同名热点", "—");
             metrics.Controls.Add(metricsLayout);
             root.Controls.Add(metrics, 0, 2);
 
@@ -3856,7 +3850,7 @@ namespace PcManagerLite
             logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
             Label logTitle = Ui.Label(
-                "诊断与修复记录",
+                "检查结果与修复记录",
                 Palette.BodyBold,
                 Palette.Ink,
                 ContentAlignment.MiddleLeft);
@@ -3875,8 +3869,8 @@ namespace PcManagerLite
                 NativeSystem.ApplyControlTheme(_repairLog.Handle, Palette.IsDark, false);
             };
             _repairLog.Text =
-                "先检测网络。代理客户端退出后，如果本机代理端口已关闭且直连可用，可以暂停手动代理。\r\n" +
-                "快速修复刷新 DNS 和 ARP 缓存。高级重置适用于协议栈故障，执行后需要重启。";
+                "点击下面的「修复网络」，程序会自动检查网卡、Wi-Fi、IP、网关、DNS、上网、代理等 12 项。\r\n" +
+                "能自动处理的问题会直接修好；需要你手动处理的，会在结果里写清楚。";
             logLayout.Controls.Add(_repairLog, 0, 1);
             logCard.Controls.Add(logLayout);
             root.Controls.Add(logCard, 0, 3);
@@ -3895,24 +3889,27 @@ namespace PcManagerLite
 
             FlowLayoutPanel buttons = new FlowLayoutPanel();
             buttons.Dock = DockStyle.Right;
-            buttons.Width = 430;
+            buttons.Width = 190;
             buttons.FlowDirection = FlowDirection.RightToLeft;
             buttons.WrapContents = false;
 
+            // 其它修复入口保留代码但不再显示：网络页只留一个「修复网络」按钮。
             _advancedRepairButton = Ui.CreateButton("高级网络重置", false);
-            _advancedRepairButton.Width = 112;
+            _advancedRepairButton.Visible = false;
             _advancedRepairButton.Click += delegate { AdvancedRepair(); };
 
+            _wifiCompatButton = Ui.CreateButton("无线兼容优化", false);
+            _wifiCompatButton.Visible = false;
+            _wifiCompatButton.Click += delegate { OptimizeWifiCompatibility(); };
+
             _quickRepairButton = Ui.CreateButton("快速修复", false);
-            _quickRepairButton.Width = 96;
+            _quickRepairButton.Visible = false;
             _quickRepairButton.Click += delegate { QuickRepair(); };
 
-            _testButton = Ui.CreateButton("开始网络检测", true);
-            _testButton.Width = 126;
-            _testButton.Click += delegate { Test(); };
+            _testButton = Ui.CreateButton("修复网络", true);
+            _testButton.Width = 168;
+            _testButton.Click += delegate { RepairNetwork(); };
 
-            buttons.Controls.Add(_advancedRepairButton);
-            buttons.Controls.Add(_quickRepairButton);
             buttons.Controls.Add(_testButton);
             actions.Controls.Add(buttons);
             actions.Resize += delegate
@@ -3927,6 +3924,192 @@ namespace PcManagerLite
         {
             _report = NetworkDiagnostics.ReadAdapter();
             ApplyReport(_report);
+            _adapterValue.Text = NetworkDoctor.ReadConnectionText();
+            if (_lastDoctor == null && !_busy)
+            {
+                _summary.Text = "点击「修复网络」开始检查";
+                _summary.ForeColor = Palette.Muted;
+            }
+        }
+
+        private void RepairNetwork()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            _busy = true;
+            SetBusy(true, "正在检查网络…");
+            _repairLog.Clear();
+            AppendLogLine("[" + DateTime.Now.ToString("HH:mm:ss") + "] 开始检查网络，请稍候…", Palette.Muted);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                NetworkRepairSession session = null;
+                string error = null;
+                try
+                {
+                    session = NetworkDoctor.RepairAll(
+                        delegate(string text)
+                        {
+                            SafeBeginInvoke(delegate
+                            {
+                                if (_busy)
+                                {
+                                    _summary.Text = text;
+                                    _summary.ForeColor = Palette.AccentDark;
+                                }
+                            });
+                        },
+                        delegate(NetworkCheck check)
+                        {
+                            SafeBeginInvoke(delegate { ShowCheckProgress(check); });
+                        });
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    FileLogger.Write("一键网络修复失败: " + ex);
+                }
+
+                SafeBeginInvoke(delegate
+                {
+                    _busy = false;
+                    SetBusy(false, null);
+                    if (session != null)
+                    {
+                        RenderSession(session);
+                    }
+                    else
+                    {
+                        _summary.Text = "修复失败：" + (error ?? "未知错误");
+                        _summary.ForeColor = Palette.Danger;
+                        AppendLogLine("修复失败：" + (error ?? "未知错误"), Palette.Danger);
+                    }
+                });
+            });
+        }
+
+        private void ShowCheckProgress(NetworkCheck check)
+        {
+            _summary.Text = check.Title + "：" + check.Detail;
+            _summary.ForeColor = check.State == CheckState.Problem ? Palette.Danger :
+                check.State == CheckState.Warning ? Palette.Warning : Palette.AccentDark;
+        }
+
+        private void RenderSession(NetworkRepairSession session)
+        {
+            _lastSession = session;
+            _lastDoctor = session.After ?? session.Before;
+            NetworkDoctorReport report = _lastDoctor;
+
+            _adapterValue.Text = report.ConnectionText;
+            _summary.Text = session.Headline;
+            int remainingWarnings = report.Count(CheckState.Warning);
+            _summary.ForeColor = session.Success && remainingWarnings == 0 ? Palette.Success :
+                report.Online ? Palette.Warning : Palette.Danger;
+
+            _ipValue.Text = "本机地址：" + (String.IsNullOrEmpty(report.LocalIp) ? "—" : report.LocalIp);
+            _gatewayValue.Text = "网关：" + (String.IsNullOrEmpty(report.Gateway) ? "—" : report.Gateway);
+            _latencyValue.Text = report.InternetLatencyMs >= 0
+                ? report.InternetLatencyMs.ToString("0") + " ms" : "—";
+            int problems = report.Count(CheckState.Problem);
+            _lossValue.Text = problems.ToString();
+            _lossValue.ForeColor = problems > 0 ? Palette.Danger : Palette.Success;
+            _jitterValue.Text = report.WifiSignal >= 0 ? report.WifiSignal + "%" : "—";
+            NetworkCheck dns = report.Find("dns");
+            _dnsValue.Text = dns != null && dns.State == CheckState.Ok ? "正常" : "异常";
+            _dnsValue.ForeColor = dns != null && dns.State == CheckState.Ok ? Palette.Success : Palette.Warning;
+            NetworkCheck gateway = report.Find("gateway");
+            _gatewayLatencyValue.Text = gateway != null && gateway.State == CheckState.Ok ? "正常" : "异常";
+            _gatewayLatencyValue.ForeColor = gateway != null && gateway.State == CheckState.Ok
+                ? Palette.Success : Palette.Warning;
+            _linkValue.Text = report.WifiBssCount > 0 ? report.WifiBssCount.ToString() : "—";
+            _proxyValue.Text = "代理和 VPN 只报告，不自动改动。";
+
+            _repairLog.Clear();
+            AppendLogLine("===== 检查结果 =====", Palette.Ink);
+            foreach (NetworkCheck check in report.Checks)
+            {
+                AppendLogLine(StatePrefix(check.State) + " " + check.Title + "：" + check.Detail,
+                    StateColor(check.State));
+            }
+            AppendLogLine("", Palette.Ink);
+            AppendLogLine("===== 本次修复 =====", Palette.Ink);
+            if (session.Fixes.Count == 0)
+            {
+                AppendLogLine("没有执行自动修复。", Palette.Muted);
+            }
+            foreach (NetworkFixResult fix in session.Fixes)
+            {
+                AppendLogLine((fix.Success ? "✓ " : "× ") + fix.Summary,
+                    fix.Success ? Palette.Success : Palette.Warning);
+                foreach (string line in fix.Lines)
+                {
+                    if (!String.IsNullOrEmpty(line))
+                    {
+                        AppendLogLine("   " + line, Palette.Muted);
+                    }
+                }
+            }
+            AppendLogLine("", Palette.Ink);
+            AppendLogLine("===== 结论 =====", Palette.Ink);
+            AppendLogLine(session.Headline, session.Success ? Palette.Success : Palette.Warning);
+            if (!String.IsNullOrEmpty(session.Advice))
+            {
+                AppendLogLine(session.Advice, Palette.Muted);
+            }
+            _repairLog.SelectionStart = 0;
+            _repairLog.SelectionLength = 0;
+        }
+
+        private void AppendLogLine(string text, Color color)
+        {
+            _repairLog.SelectionStart = _repairLog.TextLength;
+            _repairLog.SelectionLength = 0;
+            _repairLog.SelectionColor = color;
+            _repairLog.AppendText(text + "\r\n");
+        }
+
+        private static string StatePrefix(CheckState state)
+        {
+            switch (state)
+            {
+                case CheckState.Ok: return "✓";
+                case CheckState.Info: return "i";
+                case CheckState.Warning: return "!";
+                case CheckState.Problem: return "×";
+                case CheckState.Running: return "…";
+                case CheckState.Skipped: return "-";
+                default: return "·";
+            }
+        }
+
+        private Color StateColor(CheckState state)
+        {
+            switch (state)
+            {
+                case CheckState.Ok: return Palette.Success;
+                case CheckState.Warning: return Palette.Warning;
+                case CheckState.Problem: return Palette.Danger;
+                case CheckState.Running: return Palette.AccentDark;
+                default: return Palette.Muted;
+            }
+        }
+
+        // 兼容首页「一键体检」的旧网络摘要。
+        private void ApplyOldReport(NetworkReport report)
+        {
+            _report = report;
+            if (_lastDoctor != null)
+            {
+                return;
+            }
+            _adapterValue.Text = report.Available ? report.AdapterName + " · " + report.LinkSpeed : "未检测到可用网络";
+            _ipValue.Text = "本机地址：" + report.LocalAddress;
+            _gatewayValue.Text = "网关：" + report.Gateway;
+            _summary.Text = report.Summary;
+            _linkValue.Text = report.LinkSpeed;
         }
 
         private void OpenWifiRepair()
@@ -3944,44 +4127,10 @@ namespace PcManagerLite
 
         public void ApplyReport(NetworkReport report)
         {
-            if (report == null)
+            if (report != null)
             {
-                return;
+                ApplyOldReport(report);
             }
-            _report = report;
-            _adapterValue.Text = report.Available
-                ? report.AdapterName + " · " + report.LinkSpeed
-                : "未检测到可用网络";
-            _adapterValue.ForeColor = report.Available ? Palette.Ink : Palette.Danger;
-            _ipValue.Text = "本机地址：" + report.LocalAddress;
-            _gatewayValue.Text = "网关：" + report.Gateway;
-            _summary.Text = report.Summary;
-            _linkValue.Text = report.LinkSpeed;
-            _proxyValue.Text = "代理状态：" + report.ProxyStatus;
-            _proxyRepairButton.Text = _pausedProxy == null ? "暂停失效代理" : "恢复原代理";
-            _proxyRepairButton.Visible = _pausedProxy != null || report.StaleLocalProxy != null;
-            if (!report.Tested)
-            {
-                _summary.ForeColor = report.Available ? Palette.AccentDark : Palette.Danger;
-                _latencyValue.Text = "待检测";
-                _lossValue.Text = "待检测";
-                _jitterValue.Text = "待检测";
-                _dnsValue.Text = "待检测";
-                _gatewayLatencyValue.Text = "待检测";
-                _dnsValue.ForeColor = Palette.Muted;
-                return;
-            }
-            _summary.ForeColor =
-                report.HttpsReachable
-                    ? Palette.Success
-                    : report.Available ? Palette.Warning : Palette.Danger;
-            _latencyValue.Text = Format.Milliseconds(report.InternetLatencyMs);
-            _lossValue.Text = report.PacketLossPercent.ToString("0.#") + " %";
-            _dnsValue.Text = report.DnsResolved ? "正常" : "异常";
-            _dnsValue.ForeColor = report.DnsResolved ? Palette.Success :
-                report.HttpsReachable ? Palette.Muted : Palette.Warning;
-            _jitterValue.Text = Format.Milliseconds(report.JitterMs);
-            _gatewayLatencyValue.Text = Format.Milliseconds(report.GatewayLatencyMs);
         }
 
         private void Test()
@@ -4001,6 +4150,7 @@ namespace PcManagerLite
                         _summary.Text = text;
                     });
                 });
+                string wifiHint = WifiRepair.BuildQuickStabilitySummary();
                 SafeBeginInvoke(delegate
                 {
                     _busy = false;
@@ -4013,6 +4163,10 @@ namespace PcManagerLite
                             report.Summary,
                             Format.Milliseconds(report.InternetLatencyMs),
                             report.PacketLossPercent));
+                    if (!String.IsNullOrEmpty(wifiHint))
+                    {
+                        _repairLog.AppendText("\r\n" + wifiHint);
+                    }
                 });
             });
         }
@@ -4121,10 +4275,113 @@ namespace PcManagerLite
             });
         }
 
+        private void OptimizeWifiCompatibility()
+        {
+            if (_busy)
+            {
+                return;
+            }
+            _busy = true;
+            SetBusy(true, "正在检查无线网卡兼容性参数…");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WifiAdapterCompatibilityReport compat = WifiRepair.InspectAdapterCompatibility(null);
+                SafeBeginInvoke(delegate
+                {
+                    _busy = false;
+                    SetBusy(false, null);
+                    if (!compat.Found)
+                    {
+                        string msg = String.IsNullOrEmpty(compat.Error) ? "未检测到可用的无线网卡。" : compat.Error;
+                        _summary.Text = msg;
+                        _summary.ForeColor = Palette.Warning;
+                        _repairLog.AppendText(String.Format("\r\n\r\n[{0:HH:mm:ss}] {1}", DateTime.Now, msg));
+                        return;
+                    }
+                    if (compat.PendingCount > 0)
+                    {
+                        StringBuilder confirm = new StringBuilder();
+                        confirm.AppendFormat("检测到无线网卡「{0}」有 {1} 项可优化参数，用于缓解多 AP 漫游断流、受限连接与握手超时：\n\n",
+                            compat.InterfaceDescription ?? compat.AdapterName, compat.PendingCount);
+                        foreach (WifiAdapterTuningItem item in compat.Items)
+                        {
+                            if (item.NeedsChange)
+                            {
+                                confirm.AppendFormat("· {0}：{1} → {2}\n",
+                                    item.DisplayName, item.CurrentDisplay, item.TargetDisplay);
+                            }
+                        }
+                        confirm.Append("\n原参数会自动备份，可随时再次点击此按钮还原。\n应用时会重启无线网卡，Wi-Fi 将闪断约 3~5 秒。继续吗？");
+                        if (MessageBox.Show(this, confirm.ToString(), "无线兼容优化",
+                            MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                            MessageBoxDefaultButton.Button1) != DialogResult.OK)
+                        {
+                            return;
+                        }
+                        RunWifiCompatibilityAction(compat.InterfaceId, false);
+                    }
+                    else if (compat.HasBackup)
+                    {
+                        if (MessageBox.Show(this,
+                            "当前无线网卡的兼容优化参数已生效。\n\n是否恢复为优化前的原始网卡参数？（恢复时 Wi-Fi 会闪断约 3~5 秒）",
+                            "恢复无线网卡原参数", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                            MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                        {
+                            RunWifiCompatibilityAction(compat.InterfaceId, true);
+                        }
+                    }
+                    else
+                    {
+                        _summary.Text = "无线网卡兼容参数已处于推荐状态。";
+                        _summary.ForeColor = Palette.Success;
+                        _repairLog.AppendText(String.Format(
+                            "\r\n\r\n[{0:HH:mm:ss}] 无线网卡（{1}）的多 AP 漫游、首选频带和卸载参数均已处于推荐状态。",
+                            DateTime.Now, compat.InterfaceDescription ?? compat.AdapterName));
+                    }
+                });
+            });
+        }
+
+        private void RunWifiCompatibilityAction(Guid interfaceId, bool restore)
+        {
+            _busy = true;
+            SetBusy(true, restore ? "正在恢复无线网卡原参数…" : "正在应用无线兼容优化…");
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WifiAdapterApplyResult result = restore
+                    ? WifiRepair.RestoreAdapterCompatibility(interfaceId, delegate(string stage)
+                    {
+                        SafeBeginInvoke(delegate { _summary.Text = stage; });
+                    })
+                    : WifiRepair.ApplyAdapterCompatibility(interfaceId, null, null, delegate(string stage)
+                    {
+                        SafeBeginInvoke(delegate { _summary.Text = stage; });
+                    });
+                SafeBeginInvoke(delegate
+                {
+                    _busy = false;
+                    SetBusy(false, null);
+                    StringBuilder text = new StringBuilder();
+                    text.AppendFormat("\r\n\r\n[{0:HH:mm:ss}] {1}\r\n",
+                        DateTime.Now, restore ? "恢复无线网卡原参数" : "无线兼容优化");
+                    foreach (string line in result.Lines)
+                    {
+                        text.AppendLine(line);
+                    }
+                    _repairLog.AppendText(text.ToString());
+                    RefreshAdapter();
+                    _summary.Text = result.Summary;
+                    _summary.ForeColor = result.Success ? Palette.Success : Palette.Warning;
+                });
+            });
+        }
+
         private void SetBusy(bool busy, string text)
         {
             _testButton.Enabled = !busy;
+            _testButton.Text = busy ? "正在修复…" : "修复网络";
             _quickRepairButton.Enabled = !busy;
+            _wifiCompatButton.Enabled = !busy;
             _advancedRepairButton.Enabled = !busy;
             _proxyRepairButton.Enabled = !busy;
             _progress.Visible = busy;
@@ -4192,18 +4449,21 @@ namespace PcManagerLite
         private readonly Label _internet;
         private readonly Label _guidance;
         private readonly Button _repair;
+        private readonly Button _compatButton;
         private readonly Button _historyButton;
         private readonly Button _settings;
         private bool _repairing;
         private int _historyRequest;
         private string _history;
+        private string _recommended5G;
+        private WifiAdapterCompatibilityReport _compatReport;
 
         public WifiRepairDialog()
         {
             Text = "Wi-Fi 诊断与修复";
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(708, 462);
-            MinimumSize = new Size(540, 480);
+            ClientSize = new Size(732, 476);
+            MinimumSize = new Size(640, 480);
             ShowInTaskbar = false;
             Font = Palette.Body;
             BackColor = Palette.Canvas;
@@ -4292,24 +4552,29 @@ namespace PcManagerLite
                 WrapContents = false
             };
             _repair = Ui.CreateButton("连接并修复", true);
-            _repair.Width = 132;
+            _repair.Width = 122;
             _repair.Enabled = false;
             _repair.Click += delegate { RepairSelection(); };
+            _compatButton = Ui.CreateButton("无线兼容优化", false);
+            _compatButton.Width = 124;
+            _compatButton.Enabled = false;
+            _compatButton.Click += delegate { OptimizeCompatibility(); };
             _settings = Ui.CreateButton("系统 Wi-Fi 设置", false);
-            _settings.Width = 151;
+            _settings.Width = 142;
             _settings.Click += delegate
             {
                 try { Process.Start("ms-settings:network-wifi"); }
                 catch { _status.Text = "请打开 Windows 设置中的「网络和 Internet → Wi-Fi」。"; }
             };
-            _historyButton = Ui.CreateButton("连接记录", false);
-            _historyButton.Width = 100;
+            _historyButton = Ui.CreateButton("诊断与记录", false);
+            _historyButton.Width = 108;
             _historyButton.Enabled = false;
             _historyButton.Click += delegate
             {
-                MessageBox.Show(this, _history, "Windows 连接记录", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, _history, "Wi-Fi 稳定性诊断与连接记录", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
             actions.Controls.Add(_repair);
+            actions.Controls.Add(_compatButton);
             actions.Controls.Add(_settings);
             actions.Controls.Add(_historyButton);
             layout.Controls.Add(actions, 0, 4);
@@ -4383,8 +4648,11 @@ namespace PcManagerLite
         {
             SavedWifi profile = _profiles.SelectedItem as SavedWifi;
             _repair.Enabled = profile != null && !_repairing;
+            _compatButton.Enabled = false;
             _historyButton.Enabled = false;
             _history = null;
+            _recommended5G = null;
+            _compatReport = null;
             if (profile == null)
             {
                 return;
@@ -4392,21 +4660,166 @@ namespace PcManagerLite
             ResetStages();
             _headline.Text = "检查「" + profile.Name + "」";
             _headline.ForeColor = Palette.Ink;
-            _status.Text = "就绪。点击连接并修复，查看故障发生在哪一步。";
+            _status.Text = "就绪。可点击「连接并修复」，或查看稳定性诊断与无线兼容优化。";
             _guidance.Text = "修复时可能暂时切换 Wi-Fi。目标网络失败时，会尝试恢复原连接。";
             int request = ++_historyRequest;
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string history;
-                try { history = WifiRepair.Describe(profile); }
+                WifiStabilityAnalysis analysis = null;
+                WifiAdapterCompatibilityReport compat = null;
+                try
+                {
+                    analysis = WifiRepair.AnalyzeStability(profile);
+                    compat = WifiRepair.InspectAdapterCompatibility(profile.InterfaceId);
+                    history = WifiRepair.Describe(profile);
+                }
                 catch (Exception ex) { history = "无法读取 Windows WLAN 记录：" + ex.Message; }
                 Post(delegate
                 {
                     if (request == _historyRequest)
                     {
                         _history = history;
+                        _recommended5G = analysis == null ? null : analysis.Recommended5GProfile;
+                        _compatReport = compat;
                         _historyButton.Enabled = !_repairing;
+                        UpdateCompatButton();
+                        if (!_repairing && analysis != null && analysis.Findings.Count > 0)
+                        {
+                            _guidance.Text = "历史异常提示：" + analysis.Findings[0] +
+                                (compat != null && compat.Found && compat.PendingCount > 0
+                                    ? String.Format("\r\n可点击「无线兼容优化」（{0} 项待优化）缓解多 AP 漫游断流与握手超时。", compat.PendingCount)
+                                    : String.Empty);
+                        }
                     }
+                });
+            });
+        }
+
+        private void UpdateCompatButton()
+        {
+            if (_compatReport == null || !_compatReport.Found)
+            {
+                _compatButton.Text = "无线兼容优化";
+                _compatButton.Enabled = false;
+                return;
+            }
+            if (_compatReport.PendingCount > 0)
+            {
+                _compatButton.Text = "无线兼容优化";
+                _compatButton.Enabled = !_repairing;
+            }
+            else if (_compatReport.HasBackup)
+            {
+                _compatButton.Text = "恢复网卡原设置";
+                _compatButton.Enabled = !_repairing;
+            }
+            else
+            {
+                _compatButton.Text = "网卡已优化";
+                _compatButton.Enabled = false;
+            }
+        }
+
+        private void OptimizeCompatibility()
+        {
+            SavedWifi profile = _profiles.SelectedItem as SavedWifi;
+            if (profile == null || _repairing || _compatReport == null || !_compatReport.Found)
+            {
+                return;
+            }
+            bool restore = _compatReport.PendingCount == 0 && _compatReport.HasBackup;
+            if (restore)
+            {
+                if (MessageBox.Show(this,
+                    "将无线网卡恢复为优化前的原始参数？\n恢复过程中 Wi-Fi 会短暂断开约 3~5 秒。",
+                    "恢复无线网卡原设置", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                {
+                    return;
+                }
+            }
+            else
+            {
+                StringBuilder confirm = new StringBuilder();
+                confirm.AppendFormat("即将为无线网卡「{0}」应用多 AP 与握手稳定性优化：\n\n",
+                    _compatReport.InterfaceDescription ?? _compatReport.AdapterName);
+                foreach (WifiAdapterTuningItem item in _compatReport.Items)
+                {
+                    if (item.NeedsChange)
+                    {
+                        confirm.AppendFormat("· {0}：{1} → {2}\n",
+                            item.DisplayName, item.CurrentDisplay, item.TargetDisplay);
+                    }
+                }
+                if (!String.IsNullOrEmpty(_recommended5G))
+                {
+                    confirm.AppendFormat("· 自动连接优先级：提升「{0}」为第 1 顺位\n", _recommended5G);
+                }
+                confirm.Append("\n原参数会自动备份，可随时一键还原。\n执行时会重启无线网卡，Wi-Fi 将闪断约 3~5 秒。继续吗？");
+                if (MessageBox.Show(this, confirm.ToString(), "无线兼容优化",
+                    MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                    MessageBoxDefaultButton.Button1) != DialogResult.OK)
+                {
+                    return;
+                }
+            }
+
+            _repairing = true;
+            _repair.Enabled = false;
+            _compatButton.Enabled = false;
+            _profiles.Enabled = false;
+            _settings.Enabled = false;
+            _historyButton.Enabled = false;
+            _headline.Text = restore ? "正在恢复无线网卡原参数" : "正在优化无线网卡兼容性";
+            _headline.ForeColor = Palette.Ink;
+            _status.Text = "正在处理…";
+            string prefer5G = restore ? null : _recommended5G;
+            string fallback = restore ? null : profile.Name;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                WifiAdapterApplyResult result;
+                WifiAdapterCompatibilityReport updatedCompat = null;
+                string updatedHistory = null;
+                try
+                {
+                    result = restore
+                        ? WifiRepair.RestoreAdapterCompatibility(profile.InterfaceId, delegate(string stage)
+                        {
+                            Post(delegate { _status.Text = stage; });
+                        })
+                        : WifiRepair.ApplyAdapterCompatibility(profile.InterfaceId, prefer5G, fallback, delegate(string stage)
+                        {
+                            Post(delegate { _status.Text = stage; });
+                        });
+                    updatedCompat = WifiRepair.InspectAdapterCompatibility(profile.InterfaceId);
+                    updatedHistory = WifiRepair.Describe(profile);
+                }
+                catch (Exception ex)
+                {
+                    result = new WifiAdapterApplyResult { Summary = "操作未完成：" + ex.Message };
+                    result.Lines.Add(ex.Message);
+                }
+                Post(delegate
+                {
+                    _repairing = false;
+                    _repair.Enabled = true;
+                    _profiles.Enabled = true;
+                    _settings.Enabled = true;
+                    if (updatedCompat != null)
+                    {
+                        _compatReport = updatedCompat;
+                    }
+                    if (!String.IsNullOrEmpty(updatedHistory))
+                    {
+                        _history = updatedHistory;
+                    }
+                    _historyButton.Enabled = !String.IsNullOrEmpty(_history);
+                    UpdateCompatButton();
+                    _headline.Text = result.Summary;
+                    _headline.ForeColor = result.Success ? Palette.Success : Palette.Warning;
+                    _status.Text = result.Reconnected ? "无线连接已自动恢复" : "操作完成";
+                    _guidance.Text = String.Join(Environment.NewLine, result.Lines.ToArray());
                 });
             });
         }
@@ -4420,6 +4833,7 @@ namespace PcManagerLite
             }
             _repairing = true;
             _repair.Enabled = false;
+            _compatButton.Enabled = false;
             _profiles.Enabled = false;
             _settings.Enabled = false;
             _historyButton.Enabled = false;
@@ -4449,6 +4863,7 @@ namespace PcManagerLite
                     _profiles.Enabled = true;
                     _settings.Enabled = true;
                     _historyButton.Enabled = !String.IsNullOrEmpty(_history);
+                    UpdateCompatButton();
                     _headline.Text = result.Title;
                     _headline.ForeColor = result.InternetVerified ? Palette.Success : Palette.Ink;
                     _status.Text = result.Recovery ?? "检测完成";

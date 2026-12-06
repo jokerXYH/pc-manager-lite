@@ -1,1 +1,1 @@
-5814328ed05d63dc62980eb06650620d81decf7b8d0ee39bf5fe66eeee7cfaa2  pc-manager-lite.exe
+3499dcd683dc3ff039fc9e7254d94cf2157ed3cce58878a5182828a269d6104d  pc-manager-lite.exe

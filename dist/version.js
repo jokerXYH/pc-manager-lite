@@ -1,12 +1,12 @@
 window.PC_MANAGER_LITE_RELEASE = {
-  "versionName": "2.8.0",
-  "size": 289792,
-  "sha256": "5814328ed05d63dc62980eb06650620d81decf7b8d0ee39bf5fe66eeee7cfaa2",
-  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.8.0.exe",
+  "versionName": "2.9.0",
+  "size": 400384,
+  "sha256": "3499dcd683dc3ff039fc9e7254d94cf2157ed3cce58878a5182828a269d6104d",
+  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.9.0.exe",
   "releaseNotes": [
-    "网络诊断分别检查系统代理、HTTPS 直连、DNS 与 Ping；可暂停失效的本机手动代理并恢复",
-    "首页改为显示待处理事项和系统盘余量，提供清理、软件更新和网络入口",
-    "清理前可预览目录与预计释放量，回收站、Windows.old 等高影响项目需额外确认",
-    "软件管理支持通过 WinGet 检查和选择更新，逐项显示执行结果"
+    "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",
+    "新增同名 Wi-Fi 热点逐个验证，自动避开能连上但上不了网的坏热点",
+    "网络诊断覆盖网卡、服务、Wi-Fi、稳定性、IP、网关、DNS、上网、代理、VPN、时间、hosts 十二项",
+    "修复结果在页面内逐项说明；代理和 VPN 只报告，不自动改动"
   ]
 };
