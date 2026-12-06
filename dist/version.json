@@ -1,5 +1,5 @@
 {
-  "versionName": "2.9.0",
+  "versionName": "2.9.1",
   "size": 400384,
   "releaseNotes": [
     "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",

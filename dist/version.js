@@ -1,8 +1,8 @@
 window.PC_MANAGER_LITE_RELEASE = {
-  "versionName": "2.9.0",
+  "versionName": "2.9.1",
   "size": 400384,
-  "sha256": "3499dcd683dc3ff039fc9e7254d94cf2157ed3cce58878a5182828a269d6104d",
-  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.9.0.exe",
+  "sha256": "e63d36131cd8b269289e50999169ec6278b500b7cad332a05b15e1e111705ac8",
+  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.9.1.exe",
   "releaseNotes": [
     "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",
     "新增同名 Wi-Fi 热点逐个验证，自动避开能连上但上不了网的坏热点",

@@ -6,7 +6,7 @@
 # src\app.manifest、README.md 的版本行、dist\version.js、dist\version.json
 # 与 dist\SHA256.txt 都由本脚本自动生成/同步。
 # ============================================================
-$Version = "2.9.0"
+$Version = "2.9.1"
 $ReleaseNotes = @(
     "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",
     "新增同名 Wi-Fi 热点逐个验证，自动避开能连上但上不了网的坏热点",
