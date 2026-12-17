@@ -44,3 +44,17 @@ SOFTWARE.
 
 The same MIT permission text applies to the ideas used from BitBroom and
 FluentCleaner under their respective copyright notices above.
+
+Embedded local filtering components
+
+Titanium.Web.Proxy 3.2.0, Copyright (c) Titanium 2015-2020
+Portable.BouncyCastle 1.9.0, Copyright (c) 2000-2021 Legion of the Bouncy Castle Inc.
+BrotliSharpLib 0.3.3, Copyright (c) 2017-2019 master131
+Brotli, Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors
+Microsoft.Win32.Registry, System.Buffers, System.Memory, System.Numerics.Vectors,
+System.Runtime.CompilerServices.Unsafe, System.Security.AccessControl,
+System.Security.Principal.Windows and System.Threading.Tasks.Extensions,
+Copyright (c) Microsoft Corporation and contributors.
+
+The MIT permission and warranty text above applies to these components.
+Subscription lists are downloaded separately and are not embedded.

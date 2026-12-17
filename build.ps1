@@ -6,12 +6,12 @@
 # src\app.manifest、README.md 的版本行、dist\version.js、dist\version.json
 # 与 dist\SHA256.txt 都由本脚本自动生成/同步。
 # ============================================================
-$Version = "2.9.1"
+$Version = "2.10.0"
 $ReleaseNotes = @(
-    "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",
-    "新增同名 Wi-Fi 热点逐个验证，自动避开能连上但上不了网的坏热点",
-    "网络诊断覆盖网卡、服务、Wi-Fi、稳定性、IP、网关、DNS、上网、代理、VPN、时间、hosts 十二项",
-    "修复结果在页面内逐项说明；代理和 VPN 只报告，不自动改动"
+    "新增登录自启守护，支持托盘暂停、恢复和退出，不自动解密 HTTPS",
+    "新增安全防护中的本地广告过滤，支持规则订阅、白名单和过滤记录",
+    "仅处理显式接入的应用流量，不修改系统代理和 Clash 配置",
+    "网络修复移除代理写入功能，检测到 Clash 或 Mihomo 时跳过 DNS 和协议栈修改"
 )
 
 $compiler = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -77,7 +77,18 @@ if (Test-Path -LiteralPath $readmePath) {
 
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
 
+$artifacts = Join-Path $root 'work\filter'
+dotnet build (Join-Path $root 'src\AdFilter.Dependencies.csproj') -c Release --artifacts-path $artifacts --nologo
+if ($LASTEXITCODE -ne 0) { throw "广告过滤依赖构建失败" }
+$lib = Join-Path $artifacts 'bin\AdFilter.Dependencies\release'
+$resources = Get-ChildItem $lib -Filter *.dll | Where-Object BaseName -ne 'AdFilter.Dependencies' | ForEach-Object { "/resource:$($_.FullName),filter.$($_.Name)" }
+$guard = Join-Path $artifacts 'PcManagerFilter.exe'
+$filterSources = @((Join-Path $root "src\AdFilter.cs"), (Join-Path $root "src\FilterTray.cs"))
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /define:FILTER_GUARD /win32icon:$icon /out:$guard @resources "/reference:$lib\Titanium.Web.Proxy.dll" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/resource:$root\THIRD-PARTY-NOTICES.txt,THIRD-PARTY-NOTICES.txt" $filterSources $assemblyInfo
+if ($LASTEXITCODE -ne 0) { throw "守护程序编译失败" }
 $sources = @(
+    (Join-Path $root "src\AdFilter.cs"),
+    (Join-Path $root "src\FilterTray.cs"),
     (Join-Path $root "src\ManagerServices.cs"),
     (Join-Path $root "src\WifiRepair.cs"),
     (Join-Path $root "src\WifiAccessPointRepair.cs"),
@@ -98,6 +109,10 @@ $sources = @(
     /reference:System.dll `
     /reference:System.Core.dll `
     /reference:System.Drawing.dll `
+    "/resource:$root\THIRD-PARTY-NOTICES.txt,THIRD-PARTY-NOTICES.txt" `
+    "/resource:$guard,PcManagerFilter.exe" `
+    @resources `
+    "/reference:$lib\Titanium.Web.Proxy.dll" `
     /reference:System.Management.dll `
     /reference:System.Web.Extensions.dll `
     /reference:System.Windows.Forms.dll `

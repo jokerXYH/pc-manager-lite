@@ -20,6 +20,7 @@ namespace PcManagerLite
         [STAThread]
         private static void Main(string[] args)
         {
+            AppDomain.CurrentDomain.AssemblyResolve += FilterLoader.Resolve;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             try
@@ -3718,9 +3719,6 @@ namespace PcManagerLite
         private readonly ProgressBar _progress;
         private readonly RichTextBox _repairLog;
         private readonly Label _proxyValue;
-        private readonly Button _proxyRepairButton;
-        private Uri _pausedProxy;
-        private int _originalProxyFlags;
         private NetworkReport _report;
         private NetworkDoctorReport _lastDoctor;
         private NetworkRepairSession _lastSession;
@@ -3805,10 +3803,6 @@ namespace PcManagerLite
             _proxyValue = Ui.Label("代理和 VPN 只报告，不自动改动。", Palette.Small, Palette.Muted, ContentAlignment.MiddleLeft);
             _proxyValue.AutoSize = true;
             _proxyValue.Margin = new Padding(0, 11, 12, 0);
-            _proxyRepairButton = Ui.CreateButton("暂停失效代理", false);
-            _proxyRepairButton.AutoSize = true;
-            _proxyRepairButton.Visible = false;
-            _proxyRepairButton.Click += delegate { ChangeProxy(); };
             proxyActions.Controls.Add(_proxyValue);
             adapterLayout.Controls.Add(proxyActions, 0, 2);
             adapterLayout.SetColumnSpan(proxyActions, 2);
@@ -4171,53 +4165,6 @@ namespace PcManagerLite
             });
         }
 
-        private void ChangeProxy()
-        {
-            bool restore = _pausedProxy != null;
-            Uri proxy = restore ? _pausedProxy : _report == null ? null : _report.StaleLocalProxy;
-            if (_busy || proxy == null ||
-                MessageBox.Show(this,
-                    (restore ? "重新启用手动代理 " : "暂停失效的手动代理 ") + proxy.Authority + "？\n" +
-                    "代理地址会保留，也可以从 Windows 代理设置启用。",
-                    "Windows 手动代理", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
-                    MessageBoxDefaultButton.Button2) != DialogResult.OK)
-            {
-                return;
-            }
-            _busy = true;
-            SetBusy(true, "正在核对代理状态…");
-            int? restoreFlags = restore ? (int?)_originalProxyFlags : null;
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                bool success = false;
-                int previousFlags = 0;
-                string message;
-                try { message = NetworkDiagnostics.ChangeLocalProxy(proxy, restoreFlags, out success, out previousFlags); }
-                catch (Exception ex)
-                {
-                    FileLogger.Write("修改 Windows 手动代理失败: " + ex.GetType().Name);
-                    message = "无法更新代理设置，请从 Windows 代理设置处理。";
-                }
-                SafeBeginInvoke(delegate
-                {
-                    _busy = false;
-                    SetBusy(false, null);
-                    _repairLog.AppendText("\r\n\r\n" + message);
-                    if (success)
-                    {
-                        _pausedProxy = restore ? null : proxy;
-                        _originalProxyFlags = previousFlags;
-                        Test();
-                    }
-                    else
-                    {
-                        _summary.Text = message;
-                        _summary.ForeColor = Palette.Warning;
-                    }
-                });
-            });
-        }
-
         private void QuickRepair()
         {
             if (_busy)
@@ -4383,7 +4330,6 @@ namespace PcManagerLite
             _quickRepairButton.Enabled = !busy;
             _wifiCompatButton.Enabled = !busy;
             _advancedRepairButton.Enabled = !busy;
-            _proxyRepairButton.Enabled = !busy;
             _progress.Visible = busy;
             if (!String.IsNullOrWhiteSpace(text))
             {
@@ -6475,14 +6421,19 @@ namespace PcManagerLite
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
             Controls.Add(root);
 
-            root.Controls.Add(
-                Ui.BuildPageHeader(
-                    "安全防护",
-                    "调用 Windows Defender 检查系统安全，不常驻后台、不加载病毒库",
-                    "刷新状态",
-                    delegate { RefreshState(true); }),
-                0,
-                0);
+            var header = (TableLayoutPanel)Ui.BuildPageHeader(
+                "安全防护",
+                "Windows Defender 扫描与本地广告过滤",
+                "刷新状态",
+                delegate { RefreshState(true); });
+            header.ColumnCount = 3;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 142F));
+            Button filter = Ui.CreateButton("广告过滤", true);
+            filter.Dock = DockStyle.Fill;
+            filter.Margin = new Padding(12, 15, 0, 15);
+            filter.Click += delegate { AdGuardTray.Open(FindForm()); };
+            header.Controls.Add(filter, 2, 0);
+            root.Controls.Add(header, 0, 0);
 
             TableLayoutPanel stats = new TableLayoutPanel();
             stats.Dock = DockStyle.Fill;

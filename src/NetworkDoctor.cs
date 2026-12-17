@@ -42,7 +42,6 @@ namespace PcManagerLite
         ConnectWifi,
         WifiAp,
         RenewIp,
-        PauseProxy,
         SyncTime,
         UsePublicDns,
         FlushCaches,
@@ -165,8 +164,6 @@ namespace PcManagerLite
     {
         public bool Success;
         public bool RestartRequired;
-        public bool ProxyPaused;
-        public int ProxyPreviousFlags;
         public string Summary;
         public readonly List<string> Lines = new List<string>();
     }
@@ -218,7 +215,7 @@ namespace PcManagerLite
         {
             ProxyInspection result = new ProxyInspection();
             int flags;
-            if (ProxyFlags(false, 0, out flags))
+            if (ReadProxyFlags(out flags))
             {
                 result.Enabled = (flags & ManualProxyFlag) != 0;
                 result.UsesPac = (flags & AutoConfigFlag) != 0;
@@ -671,7 +668,6 @@ namespace PcManagerLite
         // 代理/VPN 只报告，不自动改。避免把用户正在使用的梯子或加速器误关掉。
         private static readonly FixAction[] ReportedOnly =
         {
-            FixAction.PauseProxy,
             FixAction.OpenProxySettings
         };
 
@@ -1910,7 +1906,6 @@ namespace PcManagerLite
                 case FixAction.WifiAp:
                     return "逐个验证同名 Wi-Fi 热点，避开能连上但上不了网的坏热点";
                 case FixAction.RenewIp: return "重新获取 IP 地址（网络会断开几秒）";
-                case FixAction.PauseProxy: return "关闭已失效的系统代理（代理地址会保留）";
                 case FixAction.SyncTime: return "校准电脑时间";
                 case FixAction.UsePublicDns: return "把 DNS 换成公共 DNS 223.5.5.5 / 119.29.29.29（可一键恢复）";
                 case FixAction.FlushCaches: return "清理 DNS 和网络缓存";
@@ -1957,9 +1952,33 @@ namespace PcManagerLite
 
         // ---------------------------------------------------------------- 修复执行
 
+        private static bool ProtectTunnel(NetworkFixResult result)
+        {
+            foreach (var process in System.Diagnostics.Process.GetProcesses())
+            {
+                using (process)
+                {
+                    try
+                    {
+                        string name = process.ProcessName.ToLowerInvariant();
+                        if (name.Contains("clash") || name.Contains("mihomo"))
+                        {
+                            result.Lines.Add("检测到 Clash 或 Mihomo，跳过 DNS、DHCP 和协议栈更改。");
+                            return true;
+                        }
+                    }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            return false;
+        }
+
         public static NetworkFixResult RunFix(FixAction action, NetworkDoctorReport report, Action<string> status)
         {
             NetworkFixResult result = new NetworkFixResult();
+            if ((action == FixAction.UsePublicDns || action == FixAction.UseDhcp ||
+                action == FixAction.ResetStack || action == FixAction.RenewIp) && ProtectTunnel(result))
+                return result;
             Action<string> say = delegate(string text)
             {
                 if (status != null)
@@ -2015,16 +2034,6 @@ namespace PcManagerLite
                         break;
                     case FixAction.RenewIp:
                         result.Success = RenewIp(report, result, say);
-                        break;
-                    case FixAction.PauseProxy:
-                        say("正在关闭失效的系统代理…");
-                        bool paused;
-                        int previous;
-                        string message = NetworkDiagnostics.ChangeLocalProxy(report.StaleProxy, null, out paused, out previous);
-                        result.Success = paused;
-                        result.ProxyPaused = paused;
-                        result.ProxyPreviousFlags = previous;
-                        result.Lines.Add(message);
                         break;
                     case FixAction.SyncTime:
                         result.Success = SyncTime(result, say);
@@ -2314,6 +2323,7 @@ namespace PcManagerLite
         public static NetworkFixResult RestoreDns()
         {
             NetworkFixResult result = new NetworkFixResult();
+            if (ProtectTunnel(result)) return result;
             if (!HasDnsBackup())
             {
                 result.Lines.Add("没有找到 DNS 备份，当前 DNS 未被本工具修改。");

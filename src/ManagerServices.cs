@@ -1618,7 +1618,7 @@ namespace PcManagerLite
                     int flags;
                     Uri manualProxy = ReadManualLocalProxy();
                     if (report.DirectHttpsReachable && manualProxy != null &&
-                        ProxyFlags(false, 0, out flags) && (flags & ManualProxyFlag) != 0 &&
+                        ReadProxyFlags(out flags) && (flags & ManualProxyFlag) != 0 &&
                         (flags & AutoConfigFlag) == 0 && IsProxyPortClosed(manualProxy))
                     {
                         report.StaleLocalProxy = manualProxy;
@@ -1719,47 +1719,9 @@ namespace PcManagerLite
 
         private const string InternetSettings = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         private const string InternetPolicy = @"Software\Policies\Microsoft\Windows\CurrentVersion\Internet Settings";
-        private const int DirectFlag = 1;
         private const int ManualProxyFlag = 2;
         private const int AutoConfigFlag = 4;
         private const int PerConnectionOption = 75;
-
-        public static string ChangeLocalProxy(Uri expected, int? originalFlags, out bool success, out int previousFlags)
-        {
-            success = false;
-            previousFlags = 0;
-            bool restore = originalFlags.HasValue;
-            int flags;
-            if (expected == null || !expected.Equals(ReadManualLocalProxy()) ||
-                !ProxyFlags(false, 0, out flags) ||
-                ((flags & ManualProxyFlag) != 0) == restore || (flags & AutoConfigFlag) != 0 ||
-                (restore && flags != ((originalFlags.Value & ~ManualProxyFlag) | DirectFlag)))
-            {
-                return "代理设置已变更或由策略管理，请到 Windows 代理设置核对。";
-            }
-            if (!restore && (ProbeHttps(WebRequest.GetSystemWebProxy()) ||
-                !ProbeHttps(null) || !IsProxyPortClosed(expected)))
-            {
-                return "代理状态已变化，请重新检测。";
-            }
-            int currentFlags;
-            if (!expected.Equals(ReadManualLocalProxy()) || !ProxyFlags(false, 0, out currentFlags) ||
-                currentFlags != flags)
-            {
-                return "代理设置已变更，请重新检测。";
-            }
-            int newFlags = restore ? originalFlags.Value : (flags & ~ManualProxyFlag) | DirectFlag;
-            if (!ProxyFlags(true, newFlags, out currentFlags))
-            {
-                return "Windows 未能修改代理设置，请到系统代理设置处理。";
-            }
-            InternetSetOption(IntPtr.Zero, 95, IntPtr.Zero, 0);
-            InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
-            previousFlags = flags;
-            success = true;
-            FileLogger.Write(restore ? "已恢复本机手动代理。" : "已暂停失效的本机手动代理。");
-            return restore ? "已恢复本机代理，请重新检测。" : "已暂停手动代理，代理地址已保留。";
-        }
 
         private static Uri ReadManualLocalProxy()
         {
@@ -1854,25 +1816,16 @@ namespace PcManagerLite
         private static extern bool InternetQueryOption(
             IntPtr handle, int option, ref ConnectionOptionList list, ref int length);
 
-        [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW", SetLastError = true)]
-        private static extern bool InternetSetConnectionOption(
-            IntPtr handle, int option, ref ConnectionOptionList list, int length);
-
-        [DllImport("wininet.dll", EntryPoint = "InternetSetOptionW")]
-        private static extern bool InternetSetOption(IntPtr handle, int option, IntPtr buffer, int length);
-
-        private static bool ProxyFlags(bool set, int value, out int flags)
+        private static bool ReadProxyFlags(out int flags)
         {
-            ConnectionOption option = new ConnectionOption { Option = set ? 1 : 10, Value = new IntPtr(value) };
+            ConnectionOption option = new ConnectionOption { Option = 10, Value = IntPtr.Zero };
             IntPtr buffer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ConnectionOption)));
             try
             {
                 Marshal.StructureToPtr(option, buffer, false);
                 int length = Marshal.SizeOf(typeof(ConnectionOptionList));
                 ConnectionOptionList list = new ConnectionOptionList { Size = length, Count = 1, Options = buffer };
-                bool success = set
-                    ? InternetSetConnectionOption(IntPtr.Zero, PerConnectionOption, ref list, length)
-                    : InternetQueryOption(IntPtr.Zero, PerConnectionOption, ref list, ref length);
+                bool success = InternetQueryOption(IntPtr.Zero, PerConnectionOption, ref list, ref length);
                 flags = ((ConnectionOption)Marshal.PtrToStructure(buffer, typeof(ConnectionOption))).Value.ToInt32();
                 return success;
             }
@@ -4326,7 +4279,7 @@ namespace PcManagerLite
             "securityhealth", "defender", "antivirus", "antimalware",
             "easyanticheat", "battleye", "ace-tray", "anticheatexpert",
             "iflyinput", "realtek", "audio", "nvidia", "amd", "intel graphics",
-            "codex-windows-sandbox-service", "openai.codex"
+            "codex-windows-sandbox-service", "openai.codex", "clash", "mihomo"
         };
 
         private static string BackupFile

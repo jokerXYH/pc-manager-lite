@@ -1,12 +1,12 @@
 window.PC_MANAGER_LITE_RELEASE = {
-  "versionName": "2.9.1",
-  "size": 400384,
-  "sha256": "e63d36131cd8b269289e50999169ec6278b500b7cad332a05b15e1e111705ac8",
-  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.9.1.exe",
+  "versionName": "2.10.0",
+  "size": 11445248,
+  "sha256": "63809859f08f53e11da650e6e41d538ad80b090ff70d5e7274af9a1b4315952b",
+  "downloadUrl": "https://jokerx.top/downloads/pc-manager-lite/pc-manager-lite-2.10.0.exe",
   "releaseNotes": [
-    "网络修复改为单按钮：一次点击自动诊断并修复 Wi-Fi、IP、DNS 等常见断网问题",
-    "新增同名 Wi-Fi 热点逐个验证，自动避开能连上但上不了网的坏热点",
-    "网络诊断覆盖网卡、服务、Wi-Fi、稳定性、IP、网关、DNS、上网、代理、VPN、时间、hosts 十二项",
-    "修复结果在页面内逐项说明；代理和 VPN 只报告，不自动改动"
+    "新增登录自启守护，支持托盘暂停、恢复和退出，不自动解密 HTTPS",
+    "新增安全防护中的本地广告过滤，支持规则订阅、白名单和过滤记录",
+    "仅处理显式接入的应用流量，不修改系统代理和 Clash 配置",
+    "网络修复移除代理写入功能，检测到 Clash 或 Mihomo 时跳过 DNS 和协议栈修改"
   ]
 };
