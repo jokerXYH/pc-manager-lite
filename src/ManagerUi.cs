@@ -6423,16 +6423,23 @@ namespace PcManagerLite
 
             var header = (TableLayoutPanel)Ui.BuildPageHeader(
                 "安全防护",
-                "Windows Defender 扫描与本地广告过滤",
+                "系统扫描与广告过滤",
                 "刷新状态",
                 delegate { RefreshState(true); });
-            header.ColumnCount = 3;
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 142F));
-            Button filter = Ui.CreateButton("广告过滤", true);
+            header.ColumnCount = 4;
+            header.ColumnStyles[1].Width = 112F;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118F));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 118F));
+            Button filter = Ui.CreateButton("代理过滤", false);
             filter.Dock = DockStyle.Fill;
             filter.Margin = new Padding(12, 15, 0, 15);
             filter.Click += delegate { AdGuardTray.Open(FindForm()); };
             header.Controls.Add(filter, 2, 0);
+            Button globalFilter = Ui.CreateButton("全局拦截", true);
+            globalFilter.Dock = DockStyle.Fill;
+            globalFilter.Margin = filter.Margin;
+            globalFilter.Click += delegate { using (var window = new GlobalHostsDialog()) window.ShowDialog(FindForm()); };
+            header.Controls.Add(globalFilter, 3, 0);
             root.Controls.Add(header, 0, 0);
 
             TableLayoutPanel stats = new TableLayoutPanel();

@@ -6,12 +6,11 @@
 # src\app.manifest、README.md 的版本行、dist\version.js、dist\version.json
 # 与 dist\SHA256.txt 都由本脚本自动生成/同步。
 # ============================================================
-$Version = "2.10.0"
+$Version = "2.11.0"
 $ReleaseNotes = @(
-    "新增登录自启守护，支持托盘暂停、恢复和退出，不自动解密 HTTPS",
-    "新增安全防护中的本地广告过滤，支持规则订阅、白名单和过滤记录",
-    "仅处理显式接入的应用流量，不修改系统代理和 Clash 配置",
-    "网络修复移除代理写入功能，检测到 Clash 或 Mihomo 时跳过 DNS 和协议栈修改"
+    "安全防护新增全局拦截，通过 Windows hosts 精确屏蔽广告域名",
+    "支持规则预览、放行和撤销，重启后保留，退出管家仍可生效",
+    "全局模式无需后台进程，不改 Clash、系统代理、网卡 DNS 或证书"
 )
 
 $compiler = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -89,6 +88,7 @@ if ($LASTEXITCODE -ne 0) { throw "守护程序编译失败" }
 $sources = @(
     (Join-Path $root "src\AdFilter.cs"),
     (Join-Path $root "src\FilterTray.cs"),
+    (Join-Path $root "src\GlobalHosts.cs"),
     (Join-Path $root "src\ManagerServices.cs"),
     (Join-Path $root "src\WifiRepair.cs"),
     (Join-Path $root "src\WifiAccessPointRepair.cs"),
